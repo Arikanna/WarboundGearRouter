@@ -100,6 +100,51 @@ function IsSupportedWeapon(item)
     return GetWeaponKind(item) ~= nil
 end
 
+-- v0.73a: one shared definition of inventory that WBGR can actually route.
+-- Storage Cleanup must not classify transferable non-gear (for example loose
+-- Siren Isle citrine gems) merely because those items can live in a bank.
+function WGRIsSupportedGearItem(item)
+    local info =
+        GetInstantItemInfo(
+            item
+        )
+
+    if not info
+        or not info.equipLoc
+        or info.equipLoc == ""
+    then
+        return false
+    end
+
+    if WGRArmorEquipSlots
+        and WGRArmorEquipSlots[
+            info.equipLoc
+        ]
+    then
+        return true
+    end
+
+    if WGRGlobalEquipSlots
+        and WGRGlobalEquipSlots[
+            info.equipLoc
+        ]
+    then
+        return true
+    end
+
+    if WGROffhandEquipLocs
+        and WGROffhandEquipLocs[
+            info.equipLoc
+        ]
+    then
+        return true
+    end
+
+    return IsSupportedWeapon(
+        item
+    )
+end
+
 function GetCurrentWeaponConfiguration(
     character
 )

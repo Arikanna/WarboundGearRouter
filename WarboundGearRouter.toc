@@ -1,8 +1,8 @@
-## Interface: 120105
+## Interface: 120107
 ## Title: Warbound Gear Router
 ## Notes: Routes Warbound gear through a prioritized alt roster.
 ## Author: Arikanna (Silvermoon)
-## Version: 0.72bu
+## Version: 0.73g
 ## IconTexture: Interface\AddOns\WarboundGearRouter\WBGRIcon
 ## AddonCompartmentFunc: WGRAddonCompartment_OnClick
 ## Dependencies: DataStore, DataStore_Characters, DataStore_Inventory

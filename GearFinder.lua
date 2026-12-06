@@ -150,49 +150,12 @@ end
 local function WGRGearFinderIsSupportedGear(
     itemLink
 )
-    local info =
-        GetInstantItemInfo(
+    return
+        WGRIsSupportedGearItem
+        and WGRIsSupportedGearItem(
             itemLink
         )
-
-    if not info then
-        return false
-    end
-
-    local equipLoc =
-        info.equipLoc
-
-    if not equipLoc
-        or equipLoc == ""
-    then
-        return false
-    end
-
-    if WGRArmorEquipSlots[
-        equipLoc
-    ] then
-        return true
-    end
-
-    if WGRGlobalEquipSlots[
-        equipLoc
-    ] then
-        return true
-    end
-
-    if WGROffhandEquipLocs[
-        equipLoc
-    ] then
-        return true
-    end
-
-    if IsSupportedWeapon(
-        itemLink
-    ) then
-        return true
-    end
-
-    return false
+        or false
 end
 
 local function WGRGearFinderGetSlotGroup(

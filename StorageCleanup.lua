@@ -72,6 +72,8 @@ end
 -- completed.  This raw snapshot is deliberately read-only and is used only
 -- to prove exact GUID relocation / aggregate physical counts.
 function WGRStorageCleanupSnapshotAccessiblePhysical()
+    local perfStart=WGRPerfNow and WGRPerfNow() or 0
+    local scannedItems=0
     local result={slots={},positions={},counts={},bagCounts={},byGUID={},guidCollisions={},pbk=false,wbk=false}
     if not (C_Container and C_Container.GetContainerNumSlots and
         C_Container.GetContainerItemLink) then return result end
@@ -81,6 +83,7 @@ function WGRStorageCleanupSnapshotAccessiblePhysical()
         for slotID=1,count do
             local link=C_Container.GetContainerItemLink(bagID,slotID)
             if link then
+                scannedItems=scannedItems+1
                 local item={itemLink=link,bagID=bagID,slotID=slotID,
                     location=location,source=source}
                 item.guid=WGRStorageCleanupGetPhysicalCopyGUID(bagID,slotID,link)
@@ -127,6 +130,10 @@ function WGRStorageCleanupSnapshotAccessiblePhysical()
         for _,bagID in ipairs(Tabs(Enum.BankType.Account)) do
             Scan(bagID,'WBK','WARBAND_BANK')
         end
+    end
+    if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+        WGRPerfRecord('cleanup_physical_snapshot',WGRPerfNow()-perfStart,
+            'items='..tostring(scannedItems)..' pbk='..tostring(result.pbk)..' wbk='..tostring(result.wbk))
     end
     return result
 end
@@ -1241,6 +1248,13 @@ function WGRStorageCleanupReconcileManualOverrideMovement(before,after)
     return moved,unresolved
 end
 
+local function WGRStorageCleanupHasPersistentManualOverride()
+    for _,mark in pairs(WGRStorageCleanupMarkTable()) do
+        if WGRStorageCleanupIsPersistentManualOverride(mark) then return true end
+    end
+    return false
+end
+
 local WGRStorageCleanupManualMovementSnapshot=nil
 local WGRStorageCleanupManualMovementPlayer=nil
 local WGRStorageCleanupManualMovementSerial=0
@@ -1275,7 +1289,7 @@ function WGRStorageCleanupScheduleManualMoveRefresh()
 end
 function WGRStorageCleanupPrimeManualOverrideMovementSnapshot()
     WGRStorageCleanupManualMovementRetryToken=WGRStorageCleanupManualMovementRetryToken+1
-    if not next(WGRStorageCleanupMarkTable()) then
+    if not WGRStorageCleanupHasPersistentManualOverride() then
         WGRStorageCleanupManualMovementSnapshot=nil
         WGRStorageCleanupManualMovementPlayer=nil
         return
@@ -1312,12 +1326,17 @@ if type(CreateFrame)=='function' then
         local retryDelays={0.20,0.50,0.95,1.55}
         local function Retry(before,player,token,attempt)
             if token~=WGRStorageCleanupManualMovementRetryToken then return end
+            local perfStart=WGRPerfNow and WGRPerfNow() or 0
             local livePlayer=(UnitGUID and UnitGUID('player')) or (UnitName and UnitName('player')) or nil
-            if livePlayer~=player or not next(WGRStorageCleanupMarkTable()) then return end
+            if livePlayer~=player or not WGRStorageCleanupHasPersistentManualOverride() then return end
             local current=WGRStorageCleanupSnapshotAccessiblePhysical and
                 WGRStorageCleanupSnapshotAccessiblePhysical() or nil
             if not current then return end
             local _,unresolved=WGRStorageCleanupReconcileManualOverrideMovement(before,current)
+            if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+                WGRPerfRecord('cleanup_manual_retry',WGRPerfNow()-perfStart,
+                    'attempt='..tostring(attempt)..' unresolved='..tostring(unresolved))
+            end
             if unresolved and attempt<#retryDelays and C_Timer and C_Timer.After then
                 C_Timer.After(retryDelays[attempt+1],function()
                     Retry(before,player,token,attempt+1)
@@ -1329,7 +1348,8 @@ if type(CreateFrame)=='function' then
 
         local function Capture()
             if serial~=WGRStorageCleanupManualMovementSerial then return end
-            if not next(WGRStorageCleanupMarkTable()) then
+            local perfStart=WGRPerfNow and WGRPerfNow() or 0
+            if not WGRStorageCleanupHasPersistentManualOverride() then
                 WGRStorageCleanupManualMovementSnapshot=nil
                 WGRStorageCleanupManualMovementPlayer=nil
                 WGRStorageCleanupManualMovementRetryToken=WGRStorageCleanupManualMovementRetryToken+1
@@ -1345,10 +1365,17 @@ if type(CreateFrame)=='function' then
                     WGRStorageCleanupManualMovementRetryToken=WGRStorageCleanupManualMovementRetryToken+1
                     local token=WGRStorageCleanupManualMovementRetryToken
                     C_Timer.After(retryDelays[1],function() Retry(before,player,token,1) end)
+                    if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+                        WGRPerfRecord('cleanup_manual_capture',WGRPerfNow()-perfStart,
+                            'retry=true unresolved='..tostring(unresolved))
+                    end
                     return
                 end
             end
             StoreSnapshot(current,player)
+            if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+                WGRPerfRecord('cleanup_manual_capture',WGRPerfNow()-perfStart,'retry=false')
+            end
         end
         if C_Timer and C_Timer.After then
             -- v0.72aw: BAG_UPDATE_DELAYED has already coalesced the raw bag
@@ -1372,6 +1399,34 @@ end
 -- the Bag copy WBGR staged for disposal.
 function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
     if not WGRStorageCleanupGetSettings().enabled then return 0,'Storage Cleanup is OFF' end
+    local perfStart=WGRPerfNow and WGRPerfNow() or 0
+    local owner=(type(UnitName)=='function' and UnitName('player')) or nil
+    if not owner then return 0,'Current character unavailable' end
+
+    -- v0.73f: a merchant BAG_UPDATE cannot clear anything unless this
+    -- character actually has a staged BAG disposal record. Avoid the full
+    -- physical GUID snapshot for ordinary vendor sales when there is nothing
+    -- for merchant reconciliation to do. Full explicit audits are unchanged.
+    if not requireFull then
+        local candidate=false
+        for _,mark in pairs(WGRStorageCleanupMarkTable()) do
+            local bag=type(mark)=='table' and tonumber(mark.lastBag) or nil
+            if type(mark)=='table' and mark.mode=='DISPOSE'
+                and mark.reason=='STAGED_VERIFIED_SURPLUS' and mark.owner==owner
+                and bag~=nil and bag>=0 and bag<=4 then
+                candidate=true
+                break
+            end
+        end
+        if not candidate then
+            if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+                WGRPerfRecord('cleanup_merchant_reconcile',WGRPerfNow()-perfStart,
+                    'snapshot=skipped no-staged-bag-mark')
+            end
+            return 0,'No staged bag disposal records'
+        end
+    end
+
     local snapshot=WGRStorageCleanupSnapshotAccessiblePhysical and
         WGRStorageCleanupSnapshotAccessiblePhysical() or nil
     if not snapshot then return 0,'Physical inventory unavailable' end
@@ -1382,8 +1437,6 @@ function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
     for _,item in pairs(snapshot.positions or {}) do
         if item and item.guid then live[tostring(item.guid)]=true end
     end
-    local owner=(type(UnitName)=='function' and UnitName('player')) or nil
-    if not owner then return 0,'Current character unavailable' end
     local marks=WGRStorageCleanupMarkTable()
     local removed=0
     local changedGroups={}
@@ -1413,6 +1466,10 @@ function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
         elseif WGRRefreshTodoPage then WGRRefreshTodoPage() end
         if RefreshBagnonCleanupOverlays then RefreshBagnonCleanupOverlays() end
         if WGRScheduleGearFinderRefresh then WGRScheduleGearFinderRefresh(0.1) end
+    end
+    if perfStart>0 and WGRPerfNow and WGRPerfRecord then
+        WGRPerfRecord('cleanup_merchant_reconcile',WGRPerfNow()-perfStart,
+            'snapshot=full removed='..tostring(removed)..' requireFull='..tostring(requireFull))
     end
     return removed
 end
@@ -2132,7 +2189,9 @@ local function WGRStorageCleanupSnapshotSection(records,classification,location,
     local entries={}
     local complete=true
     for _,item in ipairs(records or {}) do
-        if item.location == location then
+        if item.location == location
+            and WGRIsSupportedGearItem
+            and WGRIsSupportedGearItem(item.itemLink) then
             local link=tostring(item.itemLink or '')
             local name,_,_,_,required,_,_,_,equipLoc
             if C_Item and type(C_Item.GetItemInfo)=='function' then
@@ -2654,6 +2713,8 @@ function WGRStorageCleanupGetAccountSnapshotCandidates()
             else result.provisionalSections=result.provisionalSections+1 end
         end
         for _,entry in ipairs(section.items or {}) do
+            if WGRIsSupportedGearItem
+                and WGRIsSupportedGearItem(entry.itemLink) then
             if isIncoming then
                 result.incomingCount=result.incomingCount+1
             else
@@ -2693,6 +2754,7 @@ function WGRStorageCleanupGetAccountSnapshotCandidates()
                     result.unresolvedBindings=result.unresolvedBindings+1
                 end
                 result.records[#result.records+1]=copy
+            end
             end
         end
     end

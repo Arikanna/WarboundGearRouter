@@ -1,5 +1,6 @@
--- WBGR release highlights: explicitly opened from About, never automatic.
--- Separate presentation-only module; no changes to routing or SavedVariables.
+-- WBGR release highlights: opened from About; may be restored only when the
+-- user enables Return to the Last Page Viewed. Never shown unsolicited.
+-- Separate presentation-only module; no changes to routing logic.
 
 function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, openInterfaceSettings)
     local panel = CreateFrame("Frame", nil, aboutPage)
@@ -43,7 +44,7 @@ function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, ope
         y = y - 48 -- Clear spacing between navigation buttons and the next section.
     end
     AddText("What's New in Warbound Gear Router", 29, "GameFontNormalLarge")
-    AddText("Explore the latest features and improvements.", 21, "GameFontHighlightSmall")
+    AddText("Explore recent major features and important changes.", 21, "GameFontHighlightSmall")
 
     Section("1. Storage Cleanup  |cffffa64d(BETA)|r",
         "Find excess gear saved for future use. Enable Storage Cleanup on its page, click Scan Inventory, review CLEAN UP and NEEDS ATTENTION, then mark unwanted items DISPOSE individually or with Mark All. " ..
@@ -64,11 +65,9 @@ function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, ope
     Section("4. More Ways to Access WBGR",
         "Open WBGR from WoW's AddOn Compartment near the minimap, a LibDataBroker display addon such as Bazooka, or the standalone minimap button.", 36)
 
-    Section("5. Interface & Convenience Improvements",
-        "Return to Last Page Viewed can reopen WBGR where you left off. Mail Router at Mailbox lets you choose automatic opening, a button, or no automatic action. " ..
-        "WoW's Options > AddOns menu also has a shortcut to open WBGR's settings. " ..
-        "You can revisit these What's New highlights using the button beside the version number on About.", 50)
-    NavButton("Open Interface Settings", openInterfaceSettings)
+    Section("5. Check Surplus Now Uses Storage Cleanup",
+        "Check Surplus from the To Do tab now opens Storage Cleanup so you can review the item using the same KEEP, CLEAN UP, and NEEDS ATTENTION system before deciding what to do with it. " ..
+        "Check Surplus no longer makes a separate surplus/disposal decision on its own.", 50)
 
     Section("6. Smarter Gear Recommendations",
         "Improved duplicate handling, holder assignments, weapon configurations, and inventory movement make gear routing more reliable.", 35)

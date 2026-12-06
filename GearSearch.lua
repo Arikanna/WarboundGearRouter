@@ -1630,7 +1630,8 @@ local function WGRStorageCleanupScanContainer(result,bagID,location,passiveCache
     local count=C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerNumSlots(bagID) or 0
     for slotID=1,count do
         local link=C_Container.GetContainerItemLink(bagID,slotID)
-        if link then
+        if link and WGRIsSupportedGearItem
+            and WGRIsSupportedGearItem(link) then
             local key=passiveCache and (tostring(bagID)..':'..tostring(slotID))
             local old=key and passiveCache[key]
             local cached=old and old.itemLink==link and old.location==location
@@ -1760,7 +1761,9 @@ function WGRStorageCleanupDisposalMailCandidates(binding)
     for bag=0,4 do
         for slot=1,(C_Container.GetContainerNumSlots(bag) or 0) do
             local link=C_Container.GetContainerItemLink(bag,slot)
-            if link and WGRStorageCleanupIsDisposeCopy and
+            if link and WGRIsSupportedGearItem
+                and WGRIsSupportedGearItem(link)
+                and WGRStorageCleanupIsDisposeCopy and
                 WGRStorageCleanupIsDisposeCopy(bag,slot,link) and
                 IsTransferableContainerItem and
                 IsTransferableContainerItem(bag,slot,link) then
@@ -2381,6 +2384,11 @@ local function WGRStorageCleanupAnalyze()
                 item.cleanupReason='Trinket: review before surplus disposal'
                 review[#review+1]=item
             else
+                -- A resolved mature-router SELL result already evaluated the
+                -- active routing roster (including future holders). Preserve
+                -- that authoritative result through the later account-stock
+                -- cross-check instead of demoting the exact copy to REVIEW.
+                item.cleanupRoutingSell=true
                 item.cleanupReason='No routed use remaining'
                 surplus[#surplus+1]=item
             end
@@ -5409,6 +5417,15 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             elseif mode=='KEEP' then
                 item.cleanupReason='Manual KEEP — protected physical copy'
                 k[#k+1]=item
+            elseif item.cleanupRoutingSell and not item.cleanupOriginallyReview and guid then
+                -- The normal router has already proved that no active/future
+                -- roster recipient needs this item. That is stronger evidence
+                -- than the saved-stock allocator needs for this exact live copy.
+                -- Keep the physical GUID so Mark All / movement retain their
+                -- existing exact-copy verification; do not broaden by item link.
+                item.cleanupAccountVerifiedGUID=guid
+                item.cleanupReason='No routed use remaining'
+                s[#s+1]=item
             elseif guid and verified[key]==guid
                 and (not item.cleanupOriginallyReview or verifiedTrinket[key]==guid) then
                 item.cleanupAccountVerifiedGUID=guid

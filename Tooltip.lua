@@ -5344,8 +5344,27 @@ local function RecommendationNeedsMove(
         ~= string.lower(current)
 end
 
+local function WGRIsBagnonButtonActuallyVisible(button)
+    if not button then return false end
+
+    -- Bagnon keeps cached/recycled item buttons under hidden parent frames.
+    -- Frame:IsShown() only checks the frame itself, so it can report those
+    -- cached buttons as shown. IsVisible() includes parent visibility and
+    -- avoids doing overlay work for hidden/offline Bagnon views.
+    if type(button.IsVisible) == "function" then
+        local ok, visible = pcall(button.IsVisible, button)
+        if ok then
+            return visible == true
+        end
+    end
+
+    return type(button.IsShown) == "function"
+        and button:IsShown()
+        or false
+end
+
 local function EvaluateWarbankButton(button, generation)
-    if not button or not button:IsShown() then return end
+    if not WGRIsBagnonButtonActuallyVisible(button) then return end
 
     HideWarbankTakeOverlay(button)
     HideGoldEquipOverlay(button)
@@ -5386,7 +5405,7 @@ local function EvaluateWarbankButton(button, generation)
         itemLink,
         function(result)
             if generation and generation ~= cleanupGeneration then return end
-            if not button or not button:IsShown() then return end
+            if not WGRIsBagnonButtonActuallyVisible(button) then return end
 
             if button.bag ~= button.__WGRWarbankBag
                 or button:GetID() ~= button.__WGRWarbankSlot
@@ -5433,7 +5452,7 @@ local function EvaluateWarbankButton(button, generation)
 end
 
 local function EvaluateBagnonButton(button, generation)
-    if not button or not button:IsShown() then return end
+    if not WGRIsBagnonButtonActuallyVisible(button) then return end
 
     HideCleanupOverlay(button)
     HideWarbankTakeOverlay(button)
@@ -5492,7 +5511,7 @@ local function EvaluateBagnonButton(button, generation)
         itemLink,
         function(result)
             if generation ~= cleanupGeneration then return end
-            if not button or not button:IsShown() then return end
+            if not WGRIsBagnonButtonActuallyVisible(button) then return end
 
             if button.bag ~= button.__WGRBag
                 or button:GetID() ~= button.__WGRSlot
@@ -5559,7 +5578,7 @@ function WGRRefreshCopyOverlay(bagID,slotID)
     local buttons=byBag and byBag[slotID]
     if type(buttons)=='table' and #buttons>0 then
         for _,button in ipairs(buttons) do
-            if button and button.IsShown and button:IsShown() then
+            if WGRIsBagnonButtonActuallyVisible(button) then
                 EvaluateBagnonButton(button,cleanupGeneration)
             end
         end
@@ -5593,7 +5612,7 @@ function RefreshBagnonCleanupOverlays(dirtyBags)
     local indexed = 0
 
     local function ProcessButton(button)
-        if not button or not button.IsShown or not button:IsShown() then
+        if not WGRIsBagnonButtonActuallyVisible(button) then
             return
         end
 
@@ -5678,30 +5697,104 @@ function RefreshBagnonCleanupOverlays(dirtyBags)
         end
     else
         -- Full refresh / conservative fallback. Rebuild the runtime index while
-        -- walking Bagnon's global button namespace. Startup and bag-visibility
-        -- hooks intentionally use this path so later dirty refreshes are cheap.
+        -- walking Bagnon's global button namespace. Large Bagnon bank views can
+        -- expose hundreds of item buttons; evaluating all of them synchronously
+        -- blocks the UI for several seconds. Keep the same exact routing work,
+        -- but bound it to short slices across frames. Incremental dirty-slot
+        -- refreshes above remain synchronous because they are already narrow.
         bagnonButtonsByBag = {}
         bagnonButtonsByBagSlot = {}
         bagnonOverlaySlotSignatures = {}
-        local misses = 0
 
+        if C_Timer and C_Timer.After then
+            local i = 1
+            local misses = 0
+            local maxButtonsPerSlice = 4
+            local sliceBudgetMS = 3
+
+            local function FinishFullRefresh()
+                if generation ~= cleanupGeneration then return end
+
+                for bagID in pairs(bagnonButtonsByBag) do
+                    bagnonOverlaySlotSignatures[bagID] =
+                        WGRReadOverlayBagSignatures(bagID)
+                end
+
+                if perfStart > 0 and WGRPerfNow and WGRPerfRecord then
+                    WGRPerfRecord(
+                        "bagnon_overlays",
+                        WGRPerfNow() - perfStart,
+                        string.format(
+                            "visible=%d evaluated=%d mode=full-batched indexed=%d",
+                            visible,
+                            evaluated,
+                            indexed
+                        )
+                    )
+                end
+            end
+
+            local function StepFullRefresh()
+                if generation ~= cleanupGeneration then return end
+
+                local processed = 0
+                local sliceStart = WGRPerfNow and WGRPerfNow() or 0
+
+                while i <= 2500 and processed < maxButtonsPerSlice do
+                    local button = _G["BagnonContainerItem" .. i]
+                    i = i + 1
+                    processed = processed + 1
+
+                    if button then
+                        misses = 0
+
+                        if WGRIsBagnonButtonActuallyVisible(button) then
+                            WGRIndexBagnonButton(button)
+                            indexed = indexed + 1
+                            ProcessButton(button)
+                        end
+                    else
+                        misses = misses + 1
+
+                        if i > 1000 and misses >= 300 then
+                            i = 2501
+                            break
+                        end
+                    end
+
+                    if processed >= 1
+                        and sliceStart > 0
+                        and WGRPerfNow
+                        and (WGRPerfNow() - sliceStart) >= sliceBudgetMS
+                    then
+                        break
+                    end
+                end
+
+                if i <= 2500 then
+                    C_Timer.After(0.01, StepFullRefresh)
+                else
+                    FinishFullRefresh()
+                end
+            end
+
+            C_Timer.After(0.01, StepFullRefresh)
+            return 0, 0
+        end
+
+        -- Defensive fallback for environments without C_Timer. Normal Retail
+        -- uses the frame-sliced path above.
+        local misses = 0
         for i = 1, 2500 do
             local button = _G["BagnonContainerItem" .. i]
 
             if button then
                 misses = 0
 
-                if button.IsShown and button:IsShown() then
+                if WGRIsBagnonButtonActuallyVisible(button) then
                     WGRIndexBagnonButton(button)
-
-                    local bagID = button.bag
-                    local shouldEvaluate =
-                        (not incremental)
-                        or (type(bagID) == "number" and dirtyBags[bagID])
-
-                    if shouldEvaluate then
-                        ProcessButton(button)
-                    end
+                    indexed = indexed + 1
+                    ProcessButton(button)
                 end
             else
                 misses = misses + 1

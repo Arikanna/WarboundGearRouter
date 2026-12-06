@@ -2154,8 +2154,8 @@ local function WGRTodoBuildList()
                         todo[#todo+1]={kind='DISPOSE_GEAR',action='DISPOSE_GEAR',
                             priority=3,sortValue=0,character=playerName,count=count,
                             disposeSource=where[2],
-                            title=playerName..' — Dispose '..count..' Item'..(count==1 and '' or 's')..' ('..where[2]..')',
-                            detail='DISPOSE-marked gear physically present in '..where[2]..'. Selling and disenchanting are always manual. Right-click the copy in Gear Finder or use /wbgr undispose to restore its holder route.',
+                            title=playerName..' — Dispose '..count..' Item'..(count==1 and '' or 's')..' ('..(where[2]=='BAG' and 'Bags' or 'Personal Bank')..')',
+                            detail=(count==1 and '1 item is marked DISPOSE.' or tostring(count)..' items are marked DISPOSE.')..'\nOpen Gear Finder to review or Undispose '..(count==1 and 'it.' or 'them.'),
                             dismissKey=dismissKey,
                         }
                     end
@@ -5780,7 +5780,6 @@ local function WGRBuildAboutSubtabs(
         skipRemember
     )
         if not skipRemember
-            and key ~= "WHATS_NEW"
             and WarboundGearRouterDB
             and WarboundGearRouterDB.interface
         then
@@ -7230,129 +7229,6 @@ local function WGRMailCreateTrackerFrame()
         }
     end
 
-    -- This is an explicit user request, never a passive To Do refresh.
-    -- Read-only until physical-copy and disposal reconciliation are complete.
-    -- v0.68i: Explicit, frame-sliced To Do surplus check. The underlying
-    -- classifier and routing safeguards are unchanged; no DISPOSE decisions.
-    local function RunTodoSurplusPreview(entry,button)
-        if WGRStorageCleanupTodoCheckJob and WGRStorageCleanupTodoCheckJob.running then
-            print('|cffffaa00WBGR:|r Check Surplus is already running.');return
-        end
-        if not (WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled) then
-            print('|cffffaa00WBGR:|r Enable Storage Cleanup to check for surplus.');return
-        end
-        local name=UnitName('player')
-        if not name or tostring(name):lower()~=tostring(entry.character or ''):lower() then
-            print('|cffffaa00WBGR:|r Log onto the To Do character first.');return
-        end
-        local source=entry.action=='SEND_PBK' and 'PERSONAL_BANK' or 'BAGS'
-        if source=='PERSONAL_BANK' and not (WGRGearFinderIsPersonalBankOpen
-            and WGRGearFinderIsPersonalBankOpen()) then
-            print('|cffffaa00WBGR:|r Open Personal Bank to check its items.');return
-        end
-        if not WGRStorageCleanupStartHolderBoundCheckAsync then
-            print('|cffff5555WBGR:|r Frame-sliced surplus preview is not available.');return
-        end
-        local function restore()
-            if button then button:SetText('Check Surplus');button:SetEnabled(true) end
-        end
-        local function failed(message)
-            restore()
-            print('|cffffaa00WBGR:|r '..tostring(message))
-        end
-        local inventoryRevision=WGRStorageCleanupGetInventoryRevision and
-            WGRStorageCleanupGetInventoryRevision() or nil
-        if button then button:SetText('Checking...');button:SetEnabled(false) end
-        local job,err=WGRStorageCleanupStartHolderBoundCheckAsync(source,
-            function(report,outgoing,candidates,stats)
-                restore()
-                -- Yielding allows gameplay/inventory changes between slices.
-                -- Never show previously observed candidate copies as POSSIBLE
-                -- after they leave their original slots or monitoring is OFF.
-                if not (WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled)
-                    or tostring(UnitName('player') or '')~=tostring(name) then
-                    print('|cffffaa00WBGR:|r Inventory context changed during surplus check; rerun if needed.')
-                    return
-                end
-                if source=='PERSONAL_BANK' and not (WGRGearFinderIsPersonalBankOpen
-                    and WGRGearFinderIsPersonalBankOpen()) then
-                    print('|cffffaa00WBGR:|r Personal Bank closed during check. Please rerun.')
-                    return
-                end
-                if inventoryRevision and WGRStorageCleanupGetInventoryRevision and
-                    WGRStorageCleanupGetInventoryRevision()~=inventoryRevision then
-                    print('|cffffaa00WBGR:|r Inventory changed during surplus evaluation; no disposal marks applied. Please rerun.')
-                    return
-                end
-                for _,candidate in ipairs(candidates or {}) do
-                    if not (C_Container and C_Container.GetContainerItemLink
-                        and C_Container.GetContainerItemLink(candidate.bagID,candidate.slotID)==candidate.itemLink) then
-                        print('|cffffaa00WBGR:|r Items moved during surplus check; rerun for current results.')
-                        return
-                    end
-                    local guid=WGRStorageCleanupGetPhysicalCopyGUID and
-                        WGRStorageCleanupGetPhysicalCopyGUID(
-                            candidate.bagID,candidate.slotID,candidate.itemLink)
-                    if not candidate.guid or guid~=candidate.guid then
-                        print('|cffffaa00WBGR:|r Physical item identity changed or was unavailable during check; rerun.')
-                        return
-                    end
-                    local currentRoute,currentStatus=WGRBuildLoadedItemRecommendation(candidate.itemLink)
-                    if not (currentStatus=='ready' and currentRoute and
-                        currentRoute.kind=='holder' and currentRoute.name==candidate.normalRecipient) then
-                        print('|cffffaa00WBGR:|r Holder recommendation changed during check; rerun.')
-                        return
-                    end
-                end
-                local marked=WGRStorageCleanupApplyVerifiedAutoMarks and
-                    WGRStorageCleanupApplyVerifiedAutoMarks(report) or {applied=0,withheld=0}
-                -- This completed, deliberate Check Surplus is also a request
-                -- to see unfinished DISPOSE work again. Only restore a live
-                -- matching reminder; never clear marks or other To Dos.
-                if WGRRestoreDisposeTodoAfterManualScan then
-                    WGRRestoreDisposeTodoAfterManualScan(source)
-                end
-                if marked.applied>0 then
-                    print('|cff33ff99WBGR:|r '..marked.applied..' category-verified physical copies marked DISPOSE; holder routing suspended.')
-                elseif marked.withheld>0 then
-                    print('|cffffaa00WBGR:|r '..marked.withheld..' POSSIBLE copies remain routed: their specific stock/demand was not sufficiently verified.')
-                end
-                print(string.format('|cff33ff99WBGR:|r To Do surplus preview (%s, %s): %d outgoing, %d holder-bound checked; %d POSSIBLE excess, %d retained, %d unresolved.',
-                    tostring(name),source,outgoing or 0,report.checked or 0,
-                    #(report.possible or {}),#(report.retained or {}),#(report.uncertain or {})))
-                for i,item in ipairs(report.possible or {}) do
-                    if i<=12 then
-                        local disposed=WGRStorageCleanupIsDisposeCopy and
-                            WGRStorageCleanupIsDisposeCopy(item.bagID,item.slotID,item.itemLink)
-                        if disposed then
-                            print('  |cffaaaaaaDISPOSE:|r '..tostring(item.itemLink)..' (holder routing suspended)')
-                        else
-                            print('  |cffffbb55POSSIBLE:|r '..tostring(item.itemLink)..' (routing unchanged; do not dispose from preview)')
-                        end
-                    end
-                end
-                if #(report.possible or {})>12 then
-                    print('  '..(#report.possible-12)..' additional possible items not listed.')
-                end
-                if (outgoing or 0)>#(candidates or {}) then
-                    print('  '..(outgoing-#candidates)..' outgoing item(s) are not holder-only; normal upgrade/future routing remains protected.')
-                end
-                if stats and stats.startedAt and debugprofilestop then
-                    local wallMs=math.max(0,debugprofilestop()-stats.startedAt)
-                    print(string.format('|cff33ff99WBGR:|r Check Surplus: %.1f ms work over %d frames (largest processing slice %.1f ms; elapsed %.1f ms; skipped %d unrelated, reused %d demand checks).',
-                        stats.activeMs or 0,stats.frames or 0,stats.maxSliceMs or 0,wallMs,
-                        report.stockSkipped or 0,report.stockDemandReused or 0))
-                end
-                if report.provisional then
-                    print('|cffffaa00WBGR:|r Saved inventory has tracking gaps, incomplete coverage, or legacy scans.')
-                end
-                print('|cffffaa00WBGR:|r POSSIBLE is not disposal authorization. Only verified DISPOSE marks suspend holder routing; selling/disenchanting remains manual.')
-            end,
-            failed)
-        if not job then restore();failed(err or 'Cannot start Check Surplus');return end
-        WGRStorageCleanupTodoCheckJob=job
-    end
-
     -- Choose an explicit DISPOSE binding for the To Do quick action.  The
     -- Mail Router itself prepares from the selected binding *after* switching
     -- to the Blizzard Send tab.  An earlier candidate scan can incorrectly
@@ -7922,12 +7798,14 @@ local function WGRMailCreateTrackerFrame()
                         local ok,why=WGRMailPrepareDisposalDraft(target,binding)
                         if not ok then print('|cffffaa00WBGR:|r '..tostring(why)) end
                     end)
-                    if not (WGRMail and WGRMail.mailboxOpen) then
-                        row.detail:SetText(baseDetail..'\nOpen a mailbox to prepare disposal mail; use Storage Cleanup to move bank items.')
+                    if not bagTask then
+                        row.detail:SetText(baseDetail..'\nUse Storage Cleanup to move these items to Bags before disposing of them.')
+                    elseif not (WGRMail and WGRMail.mailboxOpen) then
+                        row.detail:SetText(baseDetail..'\nOpen a mailbox if you want WBGR to prepare a disposal mail draft.')
                     elseif not configured then
-                        row.detail:SetText(baseDetail..'\nChoose a disposal recipient in Storage Cleanup, or move items to Bags.')
+                        row.detail:SetText(baseDetail..'\nChoose a disposal recipient in Storage Cleanup if you want to mail them, or dispose of the items manually.')
                     else
-                        row.detail:SetText(baseDetail..'\nPrepare a disposal mail draft; review the recipient and press Send yourself.')
+                        row.detail:SetText(baseDetail..'\nClick Prepare Mail to create a draft; review the recipient and press Send yourself.')
                     end
                 elseif entry.kind=='DISPOSAL_MAIL_RETRIEVE' then
                     row.action:Show()
@@ -8380,17 +8258,17 @@ local function WGRMailCreateTrackerFrame()
                     row.surplusCheck:SetPoint("TOPRIGHT",
                         entry.action=="SEND_PBK" and row.action2 or row.action,
                         "BOTTOMRIGHT",0,-5)
-                    local canRun=currentName
-                        and tostring(currentName):lower()==tostring(entry.character or ''):lower()
-                        and (entry.action~='SEND_PBK'
-                            or (WGRGearFinderIsPersonalBankOpen
-                                and WGRGearFinderIsPersonalBankOpen()))
-                    row.surplusCheck:SetEnabled(canRun and true or false)
-                    row.surplusCheck:SetScript("OnClick",function() RunTodoSurplusPreview(entry,row.surplusCheck) end)
+                    row.surplusCheck:SetEnabled(true)
+                    row.surplusCheck:SetScript("OnClick",function()
+                        WGRShowMainTab("GEAR_FINDER")
+                        if WGRMailTracker.frame and WGRMailTracker.frame.ShowGearFinderView then
+                            WGRMailTracker.frame.ShowGearFinderView("CLEANUP")
+                        end
+                    end)
                     row.surplusCheck:SetScript("OnEnter",function(self)
                         GameTooltip:SetOwner(self,"ANCHOR_RIGHT")
-                        GameTooltip:AddLine("Check for Surplus (on demand)",1,0.82,0)
-                        GameTooltip:AddLine("Manually checks this source's holder-bound items. Only fully verified copies may be marked DISPOSE; provisional results remain routed. No selling, disenchanting or moving occurs.",1,1,1,true)
+                        GameTooltip:AddLine("Check Surplus",1,0.82,0)
+                        GameTooltip:AddLine("Open Storage Cleanup to check these outgoing items for possible excess gear. Review CLEAN UP results and choose what to mark DISPOSE manually; nothing is marked automatically from this To Do button.",1,1,1,true)
                         GameTooltip:Show()
                     end)
                     row.surplusCheck:SetScript("OnLeave",function() GameTooltip:Hide() end)
@@ -16049,6 +15927,7 @@ local function WGRShowPreferredOpeningPage(
             and aboutTab ~= "ROUTING_HELP"
             and aboutTab ~= "GETTING_STARTED"
             and aboutTab ~= "FAQ"
+            and aboutTab ~= "WHATS_NEW"
         then
             aboutTab =
                 "GETTING_STARTED"
