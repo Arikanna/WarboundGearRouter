@@ -459,13 +459,16 @@ function WGRGetCharacterWeaponMode(characterName)
             "ALL"
     end
 
-    local mode =
-        WarboundGearRouterDB.weaponModes[
-            string.lower(
-                characterName
-                or ""
-            )
-        ]
+    local mode = nil
+    if WGRDataGetCharacterMapValue and characterName then
+        mode = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.weaponModes,
+            characterName,
+            true
+        )
+    else
+        mode = WarboundGearRouterDB.weaponModes[string.lower(characterName or "")]
+    end
 
     if WGRIsValidWeaponMode(
         mode
@@ -484,7 +487,9 @@ function WGRSetCharacterWeaponMode(characterName, mode)
         return
     end
 
-    local key = string.lower(characterName)
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
     local defaultMode =
         WarboundGearRouterDB.routingSettings.weaponMode
         or "ALL"
@@ -494,24 +499,33 @@ function WGRSetCharacterWeaponMode(characterName, mode)
     )
         or mode == defaultMode
     then
-        WarboundGearRouterDB.weaponModes[key] =
-            nil
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(WarboundGearRouterDB.weaponModes, characterName)
+        else
+            WarboundGearRouterDB.weaponModes[key] = nil
+        end
     else
-        WarboundGearRouterDB.weaponModes[key] =
-            mode
+        if WGRDataSetCharacterMapValue then
+            WGRDataSetCharacterMapValue(WarboundGearRouterDB.weaponModes, characterName, mode)
+        else
+            WarboundGearRouterDB.weaponModes[key] = mode
+        end
     end
 end
 
 function WGRGetCustomWeaponPreference(characterName, specID)
     InitializeDatabase()
 
-    local preferences =
-        WarboundGearRouterDB.customWeaponPreferences[
-            string.lower(
-                characterName
-                or ""
-            )
-        ]
+    local preferences = nil
+    if WGRDataGetCharacterMapValue and characterName then
+        preferences = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.customWeaponPreferences,
+            characterName,
+            true
+        )
+    else
+        preferences = WarboundGearRouterDB.customWeaponPreferences[string.lower(characterName or "")]
+    end
 
     local config =
         preferences
@@ -534,25 +548,32 @@ end
 function WGRSetCustomWeaponPreference(characterName, specID, config)
     InitializeDatabase()
     if not characterName or not specID then return end
-    local key=string.lower(characterName)
-    WarboundGearRouterDB.customWeaponPreferences[key]=WarboundGearRouterDB.customWeaponPreferences[key] or {}
+    local key=WGRDataGetCanonicalCharacterKey and WGRDataGetCanonicalCharacterKey(characterName) or string.lower(characterName)
+    local preferences=WGRDataGetCharacterMapValue and WGRDataGetCharacterMapValue(
+        WarboundGearRouterDB.customWeaponPreferences, characterName, true) or WarboundGearRouterDB.customWeaponPreferences[key]
+    preferences=preferences or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(WarboundGearRouterDB.customWeaponPreferences, characterName, preferences)
+    else
+        WarboundGearRouterDB.customWeaponPreferences[key]=preferences
+    end
     if config == "ALL"
         or not WGRIsEligibleCustomWeaponConfig(
             specID,
             config
         )
     then
-        WarboundGearRouterDB.customWeaponPreferences[
-            key
-        ][tostring(specID)] =
-            nil
+        preferences[tostring(specID)] = nil
     else
-        WarboundGearRouterDB.customWeaponPreferences[
-            key
-        ][tostring(specID)] =
-            config
+        preferences[tostring(specID)] = config
     end
-    if not next(WarboundGearRouterDB.customWeaponPreferences[key]) then WarboundGearRouterDB.customWeaponPreferences[key]=nil end
+    if not next(preferences) then
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(WarboundGearRouterDB.customWeaponPreferences, characterName)
+        else
+            WarboundGearRouterDB.customWeaponPreferences[key]=nil
+        end
+    end
 end
 
 function WGRConfigListText(specID)
@@ -836,7 +857,7 @@ function WGRRepairLegacyWeaponBaselineLevelsForCharacter(
     end
 
     local level =
-        DataStore:GetCharacterLevel(
+        WGRDataGetCharacterLevel(
             character
         )
         or 0
@@ -847,15 +868,10 @@ function WGRRepairLegacyWeaponBaselineLevelsForCharacter(
         return 0
     end
 
-    local key =
-        string.lower(
-            characterName
-        )
-
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            key
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName)]
 
     if type(byCharacter)
         ~= "table"
@@ -952,12 +968,10 @@ function WGRGetSpecWeaponBaseline(
         characterName
     )
 
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            string.lower(
-                characterName
-            )
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName)]
 
     if not byCharacter then
         return nil
@@ -1162,10 +1176,10 @@ local function WGRGetInheritedWeaponBaseline(characterName, targetSpecID)
         characterName
     )
 
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            string.lower(characterName or "")
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
 
     if not byCharacter then
         return nil
@@ -1571,12 +1585,10 @@ local function WGRGetBestCompatibleSavedOffhandLevel(
         return nil
     end
 
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            string.lower(
-                characterName
-            )
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName)]
 
     if not byCharacter then
         return nil
@@ -1758,9 +1770,10 @@ function WGRGetKnownWeaponSetupForConfig(characterName, character, specID, targe
         end
     end
 
-    local byCharacter = WarboundGearRouterDB.specWeaponBaselines[
-        string.lower(characterName or "")
-    ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
     if type(byCharacter) == "table" then
         for sourceSpecKey, sourceBaseline in pairs(byCharacter) do
             local sourceSpecID = tonumber(sourceSpecKey)
@@ -1822,7 +1835,10 @@ local function WGRBuildBestOwnedWeaponSetupForSpec(
     for _, config in ipairs(allowedConfigs or {}) do
         configKeyParts[#configKeyParts + 1] = tostring(config)
     end
-    local cacheKey = string.lower(characterName)
+    local characterKey = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
+    local cacheKey = characterKey
         .. "\031" .. tostring(specID)
         .. "\031" .. table.concat(configKeyParts, ",")
     local evalCache = WGRGetRoutingEvaluationCache and WGRGetRoutingEvaluationCache() or nil
@@ -1834,10 +1850,16 @@ local function WGRBuildBestOwnedWeaponSetupForSpec(
         end
     end
 
-    local key = string.lower(characterName)
-    local owned = WarboundGearRouterDB.ownedWeaponComponents
-        and WarboundGearRouterDB.ownedWeaponComponents[key]
-        or nil
+    local key = characterKey
+    local owned = nil
+    if WarboundGearRouterDB.ownedWeaponComponents then
+        if WGRDataGetCharacterMapValue then
+            owned = WGRDataGetCharacterMapValue(
+                WarboundGearRouterDB.ownedWeaponComponents, characterName, true)
+        else
+            owned = WarboundGearRouterDB.ownedWeaponComponents[key]
+        end
+    end
 
     if type(owned) ~= "table" then
         if evalCache and evalCache.ownedWeaponSetups then
@@ -2063,13 +2085,10 @@ local function WGRGetBestKnownCompleteWeaponBaseline(
         end
     end
 
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            string.lower(
-                characterName
-                or ""
-            )
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
 
     if type(byCharacter) == "table" then
         for sourceSpecKey,
@@ -2208,7 +2227,11 @@ local function WGRSavedWeaponBaselineStillOwned(characterName, baseline)
     end
 
     local ownedTable = WarboundGearRouterDB.ownedWeaponComponents
-    local owned = ownedTable and ownedTable[string.lower(characterName)] or nil
+    local owned = ownedTable and (
+        WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(ownedTable, characterName, true)
+        or ownedTable[string.lower(characterName)]
+    ) or nil
     if type(owned) ~= "table" then
         return nil
     end
@@ -2289,8 +2312,10 @@ function WGRGetRoutingSpecWeaponBaseline(
 
     -- Only this spec's own authoritative saved baseline may contribute
     -- historical state to its routing floor.
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
     local ownBaseline = byCharacter and (byCharacter[specID] or byCharacter[tostring(specID)])
 
     if ownBaseline and ownBaseline.weaponConfigState == "INITIALIZED" then
@@ -2409,10 +2434,11 @@ function WGRBuildResetWeaponBaseline(
         { link = currentOff, level = tonumber(currentOffLevel) or 0, token = "COH" },
     }
 
-    local byCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            string.lower(characterName or "")
-        ] or {}
+    local byCharacter = (WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true))
+        or WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
+        or {}
 
     local sources = { false }
     for sourceSpecKey, sourceBaseline in pairs(byCharacter) do
@@ -2959,17 +2985,12 @@ function WGRGetIncomingWeaponUpgradeForSpecificSpec(
             -- character's active spec, however, use a compatible live piece
             -- transiently when that known side is missing. This lets equal-ilvl
             -- duplicates reroute instead of remaining false incomplete upgrades.
-            local playerName =
-                UnitName
-                and UnitName("player")
-
             local currentSpec =
                 GetCurrentSpecInfo
                 and GetCurrentSpecInfo()
 
-            if playerName
-                and characterName
-                and string.lower(playerName) == string.lower(characterName)
+            if WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(characterName)
                 and currentSpec
                 and tonumber(currentSpec.id) == tonumber(specID)
             then

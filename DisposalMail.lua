@@ -1,23 +1,96 @@
 -- v0.68r: Disposal mail requires physical-GUID proof or explicit per-copy recovery.
 -- No routing decisions, automatic mailing, vendor actions or item-link-based
 -- guesses about duplicate physical copies occur in this module.
+-- v0.73ba: DISPOSE mail is realm-aware. Preserve canonical Name-Realm
+-- identities in the transfer ledger; never Ambiguate/strip the realm here.
+-- Legacy short-name records are resolved lazily only when the shared identity
+-- layer can prove the alias safely.
 local function DName(name)
     if not name then return nil end
-    local s=tostring(name)
-    if Ambiguate then
-        local ok,value=pcall(Ambiguate,s,'short')
-        if ok and value and value~='' then s=value end
+    local s=tostring(name):match('^%s*(.-)%s*$')
+    if s=='' then return nil end
+    if WGRDataGetCanonicalCharacterIdentity then
+        local canonical=WGRDataGetCanonicalCharacterIdentity(s)
+        if canonical and tostring(canonical)~='' then s=tostring(canonical) end
+    elseif WGRDataCanonicalizeRoutingIdentity then
+        local canonical=WGRDataCanonicalizeRoutingIdentity(s)
+        if canonical and tostring(canonical)~='' then s=tostring(canonical) end
     end
-    s=s:match('^([^%-]+)') or s
-    s=s:match('^%s*(.-)%s*$')
-    return s~='' and s or nil
+    return s
+end
+local function DCurrentName()
+    local current=WGRDataGetCurrentCharacterCanonicalIdentity and
+        WGRDataGetCurrentCharacterCanonicalIdentity()
+    return DName(current or (UnitName and UnitName('player')))
 end
 local function DKey(name)
     local s=DName(name)
     return s and string.lower(s) or nil
 end
+
+local function DCompactRealmToken(value)
+    local s=tostring(value or ''):lower()
+    return (s:gsub('[^%w]',''))
+end
+
+-- Blizzard inbox sender strings may compact realm punctuation/spaces
+-- (for example "Name-ScarletCrusade") even though WBGR stores the
+-- canonical roster identity with the readable realm spacing. Resolve that mailbox
+-- presentation back to a UNIQUE known account character before comparing it
+-- with the DISPOSE transfer ledger. Never guess from a short name alone.
+local function DInboxName(name)
+    local canonical=DName(name)
+    if not name then return canonical end
+    local raw=tostring(name):match('^%s*(.-)%s*$')
+    local char,realm=raw:match('^([^%-]+)%-(.+)$')
+    if not char or not realm or not WGRDataGetAccountCharacters then
+        return canonical
+    end
+    local wantedChar=string.lower(char)
+    local wantedRealm=DCompactRealmToken(realm)
+    if wantedRealm=='' then return canonical end
+    local match=nil
+    for identity in pairs(WGRDataGetAccountCharacters() or {}) do
+        local c,r=tostring(identity):match('^([^%-]+)%-(.+)$')
+        if c and r and string.lower(c)==wantedChar and
+            DCompactRealmToken(r)==wantedRealm then
+            if match and string.lower(match)~=string.lower(tostring(identity)) then
+                return canonical
+            end
+            match=tostring(identity)
+        end
+    end
+    return match and DName(match) or canonical
+end
+local function DInboxKey(name)
+    local s=DInboxName(name)
+    return s and string.lower(s) or nil
+end
 local function DNow()
     return (GetServerTime and GetServerTime()) or (time and time()) or 0
+end
+
+-- Stable DISPOSE-mail item identity. WoW may rebuild/normalize full item
+-- hyperlinks while a physical copy moves through mail, so receive-side proof
+-- must not depend on byte-for-byte hyperlink equality. The physical-copy GUID
+-- and mailbox-session baseline remain the authority for claiming a new copy.
+local function DStableItemID(link)
+    if not link then return nil end
+    if C_Item and C_Item.GetItemInfoInstant then
+        local ok,itemID=pcall(C_Item.GetItemInfoInstant,link)
+        if ok and itemID then return tonumber(itemID) end
+    end
+    if GetItemInfoInstant then
+        local ok,itemID=pcall(GetItemInfoInstant,link)
+        if ok and itemID then return tonumber(itemID) end
+    end
+    return tonumber(tostring(link):match('item:(%d+)'))
+end
+local function DStableItemKey(link)
+    local itemID=DStableItemID(link)
+    if itemID then return 'item:'..tostring(itemID) end
+    -- Fallback is intentionally exact when no stable item ID is available.
+    return link and ('link:'..tostring(link)) or nil
 end
 local function DTable()
     InitializeDatabase()
@@ -30,10 +103,14 @@ local function DTable()
     if type(t.pendingSends)~='table' then t.pendingSends={} end
     return t
 end
+local function DItemPending(item)
+    return type(item)=='table' and item.state~='RECEIVED' and
+        item.state~='MANUALLY_RESOLVED'
+end
 local function DPending(batch)
     local n=0
     for _,item in ipairs(batch.items or {}) do
-        if item.state~='RECEIVED' then n=n+1 end
+        if DItemPending(item) then n=n+1 end
     end
     return n
 end
@@ -51,6 +128,7 @@ function WGRDisposalMailRecordSend(entries,recipient,sender)
             type(entry.itemLink)=='string' and not stored[entry.guid] then
             stored[entry.guid]=true
             items[#items+1]={sourceGUID=entry.guid,itemLink=entry.itemLink,
+                manualDispose=entry.manualDispose and true or false,
                 state='IN_TRANSIT'}
         end
     end
@@ -88,7 +166,7 @@ function WGRDisposalMailTryConfirmPendingSends()
     if type(raw)~='table' or type(raw.pendingSends)~='table' or
         #raw.pendingSends==0 then return 0,0 end
     local tableState=DTable()
-    local sender=DKey(UnitName and UnitName('player'))
+    local sender=DKey(DCurrentName())
     if not sender then return 0,0 end
     local completed=0
     for i=#tableState.pendingSends,1,-1 do
@@ -170,7 +248,7 @@ end
 -- Retry only when the original sending character can be observed. Do not
 -- reconstruct old v0.68o/p mail sends from link-only audit history.
 function WGRDisposalMailResumeSenderPending()
-    local pending=DPendingSenderCount(UnitName and UnitName('player'))
+    local pending=DPendingSenderCount(DCurrentName())
     if pending==0 then return end
     local confirmed,remaining=WGRDisposalMailTryConfirmPendingSends()
     -- Routine successful reconciliation is reflected in To Do/Recent Activity; keep chat quiet.
@@ -186,16 +264,20 @@ function WGRDisposalMailPendingList()
         local n=DPending(batch)
         if n>0 then
             local recipient=batch.returnedTo or batch.recipient
-            local key=DKey(recipient)
+            local ownerKey=DKey(recipient)
+            local needsResolution=not not batch.mailMissingObserved
+            local key=ownerKey and (ownerKey..':'..(needsResolution and 'RESOLVE' or 'RETRIEVE'))
             if key then
                 local g=groups[key]
                 if not g then
                     g={name=recipient,count=0,oldest=batch.sentAt,
-                        returned=not not batch.returnedTo,tokens={}}
+                        returned=not not batch.returnedTo,tokens={},batchIds={},
+                        needsResolution=needsResolution}
                     groups[key]=g
                 end
                 g.count=g.count+n
                 g.tokens[#g.tokens+1]=tostring(batch.id)..':'..tostring(n)
+                g.batchIds[#g.batchIds+1]=batch.id
                 g.oldest=math.min(tonumber(g.oldest) or DNow(),
                     tonumber(batch.sentAt) or DNow())
                 if batch.returnedTo then g.returned=true end
@@ -205,10 +287,14 @@ function WGRDisposalMailPendingList()
     local list={}
     for _,group in pairs(groups) do
         table.sort(group.tokens)
+        table.sort(group.batchIds)
         group.token=table.concat(group.tokens,',')
         list[#list+1]=group
     end
-    table.sort(list,function(a,b) return a.oldest<b.oldest end)
+    table.sort(list,function(a,b)
+        if a.oldest~=b.oldest then return a.oldest<b.oldest end
+        return tostring(a.name)<tostring(b.name)
+    end)
     return list
 end
 
@@ -234,7 +320,7 @@ local function DBagCopies()
     return list
 end
 function WGRDisposalMailStartInboxSession()
-    local owner=DKey(UnitName and UnitName('player'))
+    local owner=DKey(DCurrentName())
     -- Repeated MAIL_SHOW signals for a still-open session must NOT treat
     -- freshly retrieved physical copies as pre-existing Bags inventory.
     if DSession and DSession.owner==owner then return end
@@ -252,15 +338,17 @@ local function DInboxMessages()
     for i=1,n do
         local _,_,sender,subject=GetInboxHeaderInfo(i)
         if type(subject)=='string' and subject:find('WBGR Disposal',1,true) then
-            local links={};local counts={}
+            local links={};local counts={};local stableCounts={}
             for j=1,(ATTACHMENTS_MAX_RECEIVE or 16) do
                 local link=GetInboxItemLink(i,j)
                 if link then
                     links[#links+1]=link;counts[link]=(counts[link] or 0)+1
+                    local key=DStableItemKey(link)
+                    if key then stableCounts[key]=(stableCounts[key] or 0)+1 end
                 end
             end
-            messages[#messages+1]={sender=DKey(sender),subject=subject,
-                counts=counts,number=#links}
+            messages[#messages+1]={sender=DInboxKey(sender),subject=subject,
+                counts=counts,stableCounts=stableCounts,number=#links}
         end
     end
     return messages
@@ -281,66 +369,92 @@ end
 -- Only newly observed bag GUIDs may be adopted; if proof is unavailable the
 -- To Do deliberately stays pending for manual reconciliation.
 function WGRDisposalMailReconcileInbox()
-    if not DSession or DSession.owner~=DKey(UnitName and UnitName('player')) then
+    if not DSession or DSession.owner~=DKey(DCurrentName()) then
         return 0
     end
     local messages=DInboxMessages()
     local bags=DBagCopies()
     local completed=0
+    local presenceChanged=false
     for _,batch in ipairs(DTable().batches) do
         local owner=DKey(batch.returnedTo or batch.recipient)
         if owner==DSession.owner and DPending(batch)>0 then
             local isReturn=not not batch.returnedTo
             local visible={}
+            local matchingMessages=0
             for _,message in ipairs(messages) do
                 if DMatch(batch,message,isReturn) then
-                    for link,n in pairs(message.counts) do
-                        visible[link]=(visible[link] or 0)+n
+                    if (message.number or 0)>0 then matchingMessages=matchingMessages+1 end
+                    for key,n in pairs(message.stableCounts or {}) do
+                        visible[key]=(visible[key] or 0)+n
                     end
                 end
             end
+            -- v0.73v: Once the actual recipient opens a mailbox, distinguish
+            -- "mail is still retrievable" from "the transfer ledger is stale".
+            -- Absence NEVER proves receipt and does not close the ledger. It only
+            -- changes the To Do from RETRIEVE to an explicit manual-resolution
+            -- state. If the matching mail becomes visible later, return to the
+            -- normal retrieval state automatically.
+            local missing=(matchingMessages==0) or nil
+            if batch.mailMissingObserved~=missing then presenceChanged=true end
+            batch.mailPresenceCheckedAt=DNow()
+            batch.mailMissingObserved=missing
             -- Recognize matching attachments ONLY if all observed copies can
             -- be accounted for in the planned transfer (no unrelated mail).
             local outstanding={}
             for _,item in ipairs(batch.items or {}) do
-                if item.state~='RECEIVED' then
-                    outstanding[item.itemLink]=(outstanding[item.itemLink] or 0)+1
+                if DItemPending(item) then
+                    local key=DStableItemKey(item.itemLink)
+                    if key then outstanding[key]=(outstanding[key] or 0)+1 end
                 end
             end
             local matches=true
-            for link,n in pairs(visible) do
-                if n>(outstanding[link] or 0) then matches=false end
+            for key,n in pairs(visible) do
+                if n>(outstanding[key] or 0) then matches=false end
             end
             if matches then
-                for link,n in pairs(visible) do
+                for key,n in pairs(visible) do
                     if n>0 then
                         batch.observed=true
-                        batch.observedLinks=batch.observedLinks or {}
-                        batch.observedLinks[link]=math.max(batch.observedLinks[link] or 0,n)
+                        batch.observedItems=batch.observedItems or {}
+                        batch.observedItems[key]=math.max(batch.observedItems[key] or 0,n)
                     end
                 end
             end
-            if batch.observed and batch.observedLinks then
+            -- Migrate any in-session observations made by v0.73bg or earlier.
+            -- This does not create receipt proof after a reload because the new
+            -- physical GUID must still be absent from DSession.originalBag.
+            if batch.observed and not batch.observedItems and batch.observedLinks then
+                batch.observedItems={}
+                for link,n in pairs(batch.observedLinks) do
+                    local key=DStableItemKey(link)
+                    if key then batch.observedItems[key]=(batch.observedItems[key] or 0)+n end
+                end
+            end
+            if batch.observed and batch.observedItems then
                 local allowed={}
-                for link,original in pairs(batch.observedLinks) do
-                    allowed[link]=math.max(0,original-(visible[link] or 0))
+                for key,original in pairs(batch.observedItems) do
+                    allowed[key]=math.max(0,original-(visible[key] or 0))
                 end
                 for _,item in ipairs(batch.items or {}) do
-                    local link=item.itemLink
-                    if item.state~='RECEIVED' and (allowed[link] or 0)>0 then
+                    local key=DStableItemKey(item.itemLink)
+                    if DItemPending(item) and key and (allowed[key] or 0)>0 then
                         for guid,copy in pairs(bags) do
-                            if copy.link==link and not DSession.originalBag[guid] and
-                                not DSession.claimed[guid] then
+                            if DStableItemKey(copy.link)==key and
+                                not DSession.originalBag[guid] and not DSession.claimed[guid] then
+                                local receiptReason=item.manualDispose and 'MANUAL' or
+                                    (isReturn and 'RETURNED_DISPOSAL_MAIL' or 'RECEIVED_DISPOSAL_MAIL')
                                 local ok=(WGRStorageCleanupAdoptReceivedDisposalCopy and
-                                    WGRStorageCleanupAdoptReceivedDisposalCopy(copy.bag,copy.slot,link,
-                                        isReturn and 'RETURNED_DISPOSAL_MAIL' or 'RECEIVED_DISPOSAL_MAIL'))
+                                    WGRStorageCleanupAdoptReceivedDisposalCopy(copy.bag,copy.slot,copy.link,
+                                        receiptReason,item.sourceGUID))
                                 if ok then
                                     DSession.claimed[guid]=true
                                     item.receivedGUID=guid
                                     item.state='RECEIVED'
                                     item.receivedAt=DNow()
-                                    item.receivedBy=UnitName and UnitName('player')
-                                    allowed[link]=allowed[link]-1
+                                    item.receivedBy=DCurrentName()
+                                    allowed[key]=allowed[key]-1
                                     completed=completed+1
                                 end
                                 break
@@ -351,7 +465,7 @@ function WGRDisposalMailReconcileInbox()
             end
         end
     end
-    if completed>0 then
+    if completed>0 or presenceChanged then
         if WGRRefreshTodoPage then WGRRefreshTodoPage() end
         if WGRMailRefreshCurrentTodoSnapshot then
             WGRMailRefreshCurrentTodoSnapshot(true,true) end
@@ -362,6 +476,107 @@ end
 -- A returned message can be recognized without deleting or finalizing its
 -- original tracked copies. If return metadata is ambiguous, leave its task
 -- with the original recipient rather than pretending the mail was received.
+
+-- v0.73bh: Retrieve only attachments that belong to pending DISPOSE batches for
+-- the current character. This mirrors normal routed-mail retrieval while keeping
+-- DISPOSE identity/link matching isolated to the transfer ledger.
+function WGRDisposalMailRetrieveTrackedForCurrent()
+    if not (WGRMail and WGRMail.mailboxOpen) then
+        print('|cffffcc00WBGR:|r Open a mailbox first.')
+        return false
+    end
+    local owner=DKey(DCurrentName())
+    if not owner then return false end
+    if not DSession or DSession.owner~=owner then WGRDisposalMailStartInboxSession() end
+
+    local function PendingBatches()
+        local out={}
+        for _,batch in ipairs(DTable().batches or {}) do
+            local batchOwner=DKey(batch.returnedTo or batch.recipient)
+            if batchOwner==owner and DPending(batch)>0 then out[#out+1]=batch end
+        end
+        return out
+    end
+
+
+    local function FindCandidateAndCount()
+        if not (GetInboxNumItems and GetInboxHeaderInfo and GetInboxItemLink) then return nil,0 end
+        local batches=PendingBatches()
+        local total=0
+        local first=nil
+        local n=select(1,GetInboxNumItems()) or 0
+        for mailIndex=1,n do
+            local _,_,sender,subject=GetInboxHeaderInfo(mailIndex)
+            for _,batch in ipairs(batches) do
+                local isReturn=not not batch.returnedTo
+                local message={sender=DInboxKey(sender),subject=subject}
+                if DMatch(batch,message,isReturn) then
+                    -- Full item hyperlinks can be normalized/rebuilt by WoW while an
+                    -- item moves through mail. Match the stable item ID only after the
+                    -- message has already passed the canonical sender/recipient +
+                    -- WBGR Disposal subject guards, and still respect pending counts.
+                    local allowed={}
+                    for _,item in ipairs(batch.items or {}) do
+                        if DItemPending(item) then
+                            local itemID=DStableItemID(item.itemLink)
+                            if itemID then allowed[itemID]=(allowed[itemID] or 0)+1 end
+                        end
+                    end
+                    for attachmentIndex=1,(ATTACHMENTS_MAX_RECEIVE or 16) do
+                        local link=GetInboxItemLink(mailIndex,attachmentIndex)
+                        local itemID=DStableItemID(link)
+                        if itemID and (allowed[itemID] or 0)>0 then
+                            allowed[itemID]=allowed[itemID]-1
+                            total=total+1
+                            if not first then
+                                first={mailIndex=mailIndex,attachmentIndex=attachmentIndex,
+                                    link=link,itemID=itemID}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return first,total
+    end
+
+    local first,initialCount=FindCandidateAndCount()
+    if not first or initialCount==0 then
+        -- Keep the To Do pending without chat noise. A transient API/link
+        -- mismatch is not actionable unless the ledger later enters recovery.
+        return false
+    end
+
+    local function TakeNext()
+        if not (WGRMail and WGRMail.mailboxOpen) then return end
+        local candidate,beforeCount=FindCandidateAndCount()
+        if not candidate or beforeCount==0 then
+            if WGRDisposalMailOnInboxChanged then WGRDisposalMailOnInboxChanged() end
+            return
+        end
+        if not TakeInboxItem then return end
+        TakeInboxItem(candidate.mailIndex,candidate.attachmentIndex)
+        local tries=0
+        local function Verify()
+            if not (WGRMail and WGRMail.mailboxOpen) then return end
+            tries=tries+1
+            local _,afterCount=FindCandidateAndCount()
+            if afterCount<beforeCount then
+                if WGRDisposalMailOnInboxChanged then WGRDisposalMailOnInboxChanged() end
+                if C_Timer and C_Timer.After then C_Timer.After(0.08,TakeNext) else TakeNext() end
+            elseif tries<20 and C_Timer and C_Timer.After then
+                C_Timer.After(0.10,Verify)
+            else
+                print('|cffffcc00WBGR:|r DISPOSE mail retrieval paused before completion. Reopen To Do and try again.')
+            end
+        end
+        if C_Timer and C_Timer.After then C_Timer.After(0.10,Verify) else Verify() end
+    end
+
+    TakeNext()
+    return true
+end
+
 function WGRDisposalMailObserveReturns()
     if not DSession then return end
     local messages=DInboxMessages()
@@ -386,14 +601,14 @@ function WGRDisposalMailPrimeReturn(mailIndex)
     if not DSession or not GetInboxHeaderInfo then return false end
     local _,_,sender,subject=GetInboxHeaderInfo(mailIndex)
     if subject~='WBGR Disposal' then return false end
-    local senderKey=DKey(sender)
+    local senderKey=DInboxKey(sender)
     for _,batch in ipairs(DTable().batches) do
         if not batch.returnedTo and DPending(batch)>0 and
             DSession.owner==DKey(batch.recipient) and
             senderKey==DKey(batch.sender) then
             local needed={}
             for _,item in ipairs(batch.items) do
-                if item.state~='RECEIVED' then
+                if DItemPending(item) then
                     needed[item.itemLink]=(needed[item.itemLink] or 0)+1
                 end
             end
@@ -451,6 +666,98 @@ function WGRDisposalMailOnInboxChanged()
     WGRDisposalMailReconcileInbox()
 end
 
+local function DStaleResolutionBatches(batchIds)
+    local owner=DKey(DCurrentName())
+    if not owner or not DSession or DSession.owner~=owner then
+        return nil,'Open this character\'s mailbox before resolving stale DISPOSE mail records.'
+    end
+    local wanted={}
+    for _,id in ipairs(type(batchIds)=='table' and batchIds or {}) do
+        wanted[tonumber(id)]=true
+    end
+    if not next(wanted) then return nil,'No stale DISPOSE mail records selected.' end
+    local messages=DInboxMessages()
+    local result={}
+    for _,batch in ipairs(DTable().batches) do
+        if wanted[tonumber(batch.id)] then
+            if DKey(batch.returnedTo or batch.recipient)~=owner or DPending(batch)==0 then
+                return nil,'The selected DISPOSE mail records changed; refresh To Do.'
+            end
+            local isReturn=not not batch.returnedTo
+            for _,message in ipairs(messages) do
+                if DMatch(batch,message,isReturn) and (message.number or 0)>0 then
+                    batch.mailMissingObserved=nil
+                    return nil,'The tracked DISPOSE mail is visible again; retrieve it instead.'
+                end
+            end
+            if not batch.mailMissingObserved then
+                return nil,'WBGR has not confirmed that this tracked mail is absent.'
+            end
+            result[#result+1]=batch
+        end
+    end
+    if #result==0 then return nil,'No stale DISPOSE mail records remain.' end
+    return result
+end
+
+function WGRDisposalMailCommitResolveStale(batchIds)
+    local batches,reason=DStaleResolutionBatches(batchIds)
+    if not batches then return false,reason end
+    local resolved=0
+    local now=DNow()
+    local by=DCurrentName()
+    for _,batch in ipairs(batches) do
+        for _,item in ipairs(batch.items or {}) do
+            if DItemPending(item) then
+                item.state='MANUALLY_RESOLVED'
+                item.manualResolution=true
+                item.manualResolutionReason='MAIL_ABSENT_CONFIRMED'
+                item.resolvedAt=now
+                item.resolvedBy=by
+                resolved=resolved+1
+            end
+        end
+        batch.manualResolvedAt=now
+        batch.manualResolvedBy=by
+        batch.mailMissingObserved=nil
+    end
+    if WGRMailRefreshCurrentTodoSnapshot then
+        WGRMailRefreshCurrentTodoSnapshot(true,true)
+    end
+    if WGRRefreshTodoPage then WGRRefreshTodoPage() end
+    return true,'Resolved '..resolved..' stale DISPOSE mail record'..
+        (resolved==1 and '' or 's')..'. No physical item was changed.'
+end
+
+function WGRDisposalMailRequestResolveStale(batchIds)
+    -- Re-check the live inbox at click time. An old "missing" observation
+    -- must never override mail that is visible now.
+    WGRDisposalMailReconcileInbox()
+    local batches,reason=DStaleResolutionBatches(batchIds)
+    if not batches then return false,reason end
+    local count=0
+    for _,batch in ipairs(batches) do count=count+DPending(batch) end
+    if not (StaticPopupDialogs and StaticPopup_Show) then
+        return false,'Confirmation UI unavailable; nothing resolved.'
+    end
+    if not StaticPopupDialogs['WGR_CONFIRM_STALE_DISPOSAL_MAIL_RESOLUTION'] then
+        StaticPopupDialogs['WGR_CONFIRM_STALE_DISPOSAL_MAIL_RESOLUTION']={
+            text='Resolve %s stale DISPOSE mail record(s)?\n\nWBGR can see the tracked mail is no longer in this mailbox, but cannot prove what happened to those physical copies. Confirm only if you already retrieved or otherwise handled them. This closes the stale transfer records only; it does not mark, move, sell, or change any item.',
+            button1='Resolve Records',button2='Cancel',
+            OnAccept=function(self,data)
+                local ok,message=WGRDisposalMailCommitResolveStale(data and data.batchIds)
+                print((ok and '|cff33ff99WBGR:|r ' or '|cffffaa00WBGR:|r ')..tostring(message))
+            end,
+            timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
+        }
+    end
+    local copied={}
+    for _,batch in ipairs(batches) do copied[#copied+1]=batch.id end
+    StaticPopup_Show('WGR_CONFIRM_STALE_DISPOSAL_MAIL_RESOLUTION',
+        tostring(count),nil,{batchIds=copied})
+    return true,'Confirm the stale DISPOSE mail records in the Blizzard dialog.'
+end
+
 -- v0.68r: Diagnostic and USER-ASSERTED recovery for a physical copy whose
 -- original mail-to-Bags evidence was lost (for example after mailbox reopen).
 -- Never infer a copy solely from an item link. The user specifies an exact
@@ -472,15 +779,15 @@ local function DPhysicalRecoveryCandidate(bag,slot,batchId,expectedGUID)
     local marks=WarboundGearRouterDB and WarboundGearRouterDB.storageCleanupDisposalMarks
     if marks and marks[guid] then
         return nil,'This physical copy already has a KEEP/DISPOSE decision; no recovery.' end
-    local owner=DKey(UnitName and UnitName('player'))
+    local owner=DKey(DCurrentName())
     local matches={}
     for _,batch in ipairs(DTable().batches) do
         if owner==DKey(batch.returnedTo or batch.recipient) and
             (not batchId or batch.id==tonumber(batchId)) then
             for index,item in ipairs(batch.items or {}) do
-                if item.state~='RECEIVED' and item.itemLink==link then
+                if DItemPending(item) and DStableItemKey(item.itemLink)==DStableItemKey(link) then
                     matches[#matches+1]={batch=batch,index=index}
-                    break -- just one candidate per batch even for identical links
+                    break -- just one candidate per batch even for identical stable identities
                 end
             end
         end
@@ -500,15 +807,18 @@ local function DPhysicalRecoveryCandidate(bag,slot,batchId,expectedGUID)
 end
 
 function WGRDisposalMailReviewCurrentCopies()
-    local owner=DKey(UnitName and UnitName('player'))
+    local owner=DKey(DCurrentName())
     if not owner then return end
     local pending={};local total=0
     for _,batch in ipairs(DTable().batches) do
         if owner==DKey(batch.returnedTo or batch.recipient) then
             for _,item in ipairs(batch.items or {}) do
-                if item.state~='RECEIVED' then
-                    pending[item.itemLink]=pending[item.itemLink] or {}
-                    pending[item.itemLink][#pending[item.itemLink]+1]=batch.id
+                if DItemPending(item) then
+                    local key=DStableItemKey(item.itemLink)
+                    if key then
+                        pending[key]=pending[key] or {}
+                        pending[key][#pending[key]+1]=batch.id
+                    end
                     total=total+1
                 end
             end
@@ -519,10 +829,11 @@ function WGRDisposalMailReviewCurrentCopies()
     print('Only select a copy you personally verified came from this DISPOSE mail. Do not choose another identical KEEP/holder item.')
     local found=0
     for guid,copy in pairs(DBagCopies()) do
-        if pending[copy.link] then
+        local key=DStableItemKey(copy.link)
+        if key and pending[key] then
             found=found+1
             local ids={};local used={}
-            for _,id in ipairs(pending[copy.link]) do
+            for _,id in ipairs(pending[key]) do
                 if not used[id] then ids[#ids+1]=id;used[id]=true end
             end
             table.sort(ids)
@@ -574,7 +885,7 @@ function WGRDisposalMailCommitManualRecovery(data)
     if not ok then return false,why or 'Physical copy not eligible for DISPOSE.' end
     local item=candidate.batch.items[candidate.index]
     item.state='RECEIVED';item.receivedGUID=candidate.guid
-    item.receivedBy=UnitName and UnitName('player')
+    item.receivedBy=DCurrentName()
     item.receivedAt=DNow();item.manualRecovery=true
     if DSession then DSession.claimed[candidate.guid]=true end
     if WGRMailRefreshCurrentTodoSnapshot then
@@ -585,7 +896,7 @@ function WGRDisposalMailCommitManualRecovery(data)
 end
 
 function WGRDisposalMailDiagnoseCurrent()
-    local owner=DKey(UnitName and UnitName('player'))
+    local owner=DKey(DCurrentName())
     local session=DSession and DSession.owner==owner
     local bags=DBagCopies()
     local messages=session and DInboxMessages() or {}
@@ -605,7 +916,7 @@ function WGRDisposalMailDiagnoseCurrent()
             local matching,new,baseline=0,0,0
             for guid,copy in pairs(bags) do
                 for _,item in ipairs(batch.items) do
-                    if item.state~='RECEIVED' and item.itemLink==copy.link then
+                    if DItemPending(item) and DStableItemKey(item.itemLink)==DStableItemKey(copy.link) then
                         matching=matching+1
                         if session and DSession.originalBag[guid] then
                             baseline=baseline+1

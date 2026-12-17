@@ -1040,7 +1040,7 @@ function EvaluateWeapon(
 
             if character then
                 local level =
-                    DataStore:GetCharacterLevel(
+                    WGRDataGetCharacterLevel(
                         character
                     )
                     or 0
@@ -1311,6 +1311,11 @@ function EvaluateWeapon(
         print(" ")
     end
 
+    local resultDisplayName = result and result.name
+        and WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(result.name)
+        or (result and result.name)
+
     print(
         "|cff00ff00Warbound Gear Router - Weapon Test|r"
     )
@@ -1327,7 +1332,7 @@ function EvaluateWeapon(
         print(
             string.format(
                 "|cff00ff00Hold on: %s (Level %d, +%d ilvl)|r",
-                result.name,
+                resultDisplayName,
                 result.requiredLevel
                     or 0,
                 result.upgrade
@@ -1337,9 +1342,9 @@ function EvaluateWeapon(
 
     elseif result.kind == "upgrade" then
         if result.setupIncomplete == true then
-            print(string.format("|cff00ff00Recommended: %s (paired setup incomplete)|r", result.name))
+            print(string.format("|cff00ff00Recommended: %s (paired setup incomplete)|r", resultDisplayName))
         else
-            print(string.format("|cff00ff00Recommended: %s +%d ilvl|r", result.name, result.upgrade))
+            print(string.format("|cff00ff00Recommended: %s +%d ilvl|r", resultDisplayName, result.upgrade))
         end
         if not result.meetsThreshold and result.setupIncomplete ~= true then
             print(string.format(
@@ -1350,21 +1355,21 @@ function EvaluateWeapon(
     elseif result.kind == "holder" then
         print(string.format(
             "|cff00ff00Hold on: %s (Level %d)|r",
-            result.name,
+            resultDisplayName,
             result.level
         ))
 
     elseif result.kind == "unresolved" then
         print(string.format(
             "|cffff8800Future holder unresolved: %s (Level %d).|r",
-            result.name,
+            resultDisplayName,
             result.level
         ))
 
     elseif result.kind == "unknown" then
         print(string.format(
             "|cffff8800Unable to safely recommend: %s has incomplete weapon/spec data.|r",
-            result.name
+            resultDisplayName
         ))
 
     else
@@ -1385,6 +1390,11 @@ function EvaluateOffhand(
             newItemLevel
         )
 
+    local resultDisplayName = result and result.name
+        and WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(result.name)
+        or (result and result.name)
+
     print(
         "|cff00ff00Warbound Gear Router - Off-Hand Test|r"
     )
@@ -1399,9 +1409,9 @@ function EvaluateOffhand(
 
     if result.kind == "upgrade" then
         if result.setupIncomplete == true then
-            print(string.format("|cff00ff00Recommended: %s (paired setup incomplete)|r", result.name))
+            print(string.format("|cff00ff00Recommended: %s (paired setup incomplete)|r", resultDisplayName))
         else
-            print(string.format("|cff00ff00Recommended: %s +%d ilvl|r", result.name, result.upgrade))
+            print(string.format("|cff00ff00Recommended: %s +%d ilvl|r", resultDisplayName, result.upgrade))
         end
         if not result.meetsThreshold and result.setupIncomplete ~= true then
             print(string.format(
@@ -1412,21 +1422,21 @@ function EvaluateOffhand(
     elseif result.kind == "holder" then
         print(string.format(
             "|cff00ff00Hold on: %s (Level %d)|r",
-            result.name,
+            resultDisplayName,
             result.level
         ))
 
     elseif result.kind == "unresolved" then
         print(string.format(
             "|cffff8800Future holder unresolved: %s (Level %d).|r",
-            result.name,
+            resultDisplayName,
             result.level
         ))
 
     elseif result.kind == "unknown" then
         print(string.format(
             "|cffff8800Unable to safely recommend: %s has incomplete off-hand/spec data.|r",
-            result.name
+            resultDisplayName
         ))
 
     else

@@ -464,6 +464,16 @@ eventFrame:SetScript(
             end
 
         elseif event == "BAG_UPDATE_DELAYED" then
+            -- v0.73dp: shared-WBK changes must refresh DISPOSE Retrieve To Dos
+            -- even on a Removed recipient, whose local BAG/PBK presentation is
+            -- intentionally suppressed. Delay until the bank slot/tooltip data
+            -- has settled rather than rebuilding from the event edge itself.
+            if inventoryDirty.warbandBank
+                and WGRStorageCleanupScheduleWarbandTodoRefresh
+            then
+                WGRStorageCleanupScheduleWarbandTodoRefresh(0.40)
+            end
+
             local paused =
                 WGRRoutingIsPaused
                 and WGRRoutingIsPaused()
@@ -505,6 +515,10 @@ eventFrame:SetScript(
         elseif event == "BANKFRAME_OPENED" then
             QueueCleanupRefresh()
 
+            if WGRStorageCleanupNotifyWarbandTodoBankOpened then
+                WGRStorageCleanupNotifyWarbandTodoBankOpened()
+            end
+
             if (not WGRRoutingIsPaused
                     or not WGRRoutingIsPaused())
                 and WGRRefreshTodoPage
@@ -523,6 +537,10 @@ eventFrame:SetScript(
 
         elseif event == "BANKFRAME_CLOSED" then
             QueueCleanupRefresh()
+
+            if WGRStorageCleanupNotifyWarbandTodoBankClosed then
+                WGRStorageCleanupNotifyWarbandTodoBankClosed()
+            end
 
             if (not WGRRoutingIsPaused
                     or not WGRRoutingIsPaused())
@@ -1021,9 +1039,14 @@ WGRPopulateLauncherTooltip = function(tooltip)
     )
 
     if #tracked > 0 then
+        local displayName =
+            WGRDataFormatCharacterDisplayName
+            and WGRDataFormatCharacterDisplayName(tracked[1].name)
+            or tracked[1].name
+
         tooltip:AddLine(
             "Soonest: "
-                .. tracked[1].name
+                .. tostring(displayName)
                 .. " - "
                 .. WGRMailFormatRemaining(
                     tracked[1].remaining

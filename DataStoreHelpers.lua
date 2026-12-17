@@ -8,6 +8,10 @@
 local WGRDataStoreCharacterIndex =
     nil
 
+function WGRInvalidateCharacterIndex()
+    WGRDataStoreCharacterIndex = nil
+end
+
 -- Scoped routing-evaluation cache. Expensive held-gear/bank scans evaluate
 -- many items against the same roster. Cache DataStore reads only for the
 -- duration of one consolidated scan so correctness is preserved while
@@ -40,32 +44,37 @@ function WGRGetCharacterLevel(character)
     if cache then
         local v = cache.levels[character]
         if v ~= nil then return v end
-        v = (DataStore and DataStore.GetCharacterLevel and DataStore:GetCharacterLevel(character)) or 0
+        v = (WGRDataProviderHas("GetCharacterLevel") and WGRDataGetCharacterLevel(character)) or 0
         cache.levels[character] = v
         return v
     end
-    return (DataStore and DataStore.GetCharacterLevel and DataStore:GetCharacterLevel(character)) or 0
+    return (WGRDataProviderHas("GetCharacterLevel") and WGRDataGetCharacterLevel(character)) or 0
 end
 
 local function WGRBuildDataStoreCharacterIndex()
-    if not DataStore
-        or not DataStore.GetCharacters
-        or not DataStore.GetCharacterName
+    if not WGRDataProviderHas("GetCharacters")
+        or not WGRDataProviderHas("GetCharacterName")
     then
         return nil
     end
 
     local index = {}
 
+    local characters =
+        WGRDataGetAccountCharacters
+        and WGRDataGetAccountCharacters()
+        or WGRDataGetCharacters()
+        or {}
+
     for _, character
         in pairs(
-            DataStore:GetCharacters()
+            characters
         )
     do
         local name =
-            DataStore:GetCharacterName(
-                character
-            )
+            WGRDataGetCharacterRoutingIdentity
+            and WGRDataGetCharacterRoutingIdentity(character)
+            or WGRDataGetCharacterName(character)
 
         if name
             and name ~= ""
@@ -75,11 +84,33 @@ local function WGRBuildDataStoreCharacterIndex()
                     name
                 )
 
-            -- Preserve the old lookup behavior of accepting the first
-            -- matching character returned by DataStore.
             if not index[key] then
                 index[key] =
                     character
+            end
+
+            -- Also accept the full canonical identity as a safe alias.  This
+            -- is useful for off-realm records and makes exact Name-Realm
+            -- lookups deterministic without changing same-realm saved names.
+            if WGRDataGetCharacterCanonicalIdentity then
+                local canonical =
+                    WGRDataGetCharacterCanonicalIdentity(
+                        character
+                    )
+
+                if canonical
+                    and canonical ~= ""
+                then
+                    local canonicalKey =
+                        string.lower(
+                            canonical
+                        )
+
+                    if not index[canonicalKey] then
+                        index[canonicalKey] =
+                            character
+                    end
+                end
             end
         end
     end
@@ -97,9 +128,14 @@ function FindCharacterByName(searchName)
         return nil
     end
 
+    local resolvedName =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(searchName)
+        or searchName
+
     local key =
         string.lower(
-            searchName
+            resolvedName
         )
 
     local index =
@@ -138,11 +174,11 @@ function GetStoredItem(character, slotID)
         if byChar[slotID] ~= nil then
             return byChar[slotID] ~= false and byChar[slotID] or nil
         end
-        local item = DataStore.GetInventoryItem and DataStore:GetInventoryItem(character, slotID) or nil
+        local item = WGRDataProviderHas("GetInventoryItem") and WGRDataGetInventoryItem(character, slotID) or nil
         byChar[slotID] = item or false
         return item
     end
-    if DataStore.GetInventoryItem then return DataStore:GetInventoryItem(character, slotID) end
+    if WGRDataProviderHas("GetInventoryItem") then return WGRDataGetInventoryItem(character, slotID) end
     return nil
 end
 
@@ -568,6 +604,100 @@ function WGRBindingAllowed(
     return
         (isWarbound and settings.warbound)
         or (isBoE and settings.boe)
+end
+
+-- Delivery policy is intentionally separate from routing. The mature router
+-- still decides WHO should receive an item; this helper answers only HOW that
+-- physical copy can be moved there. Both normal routed gear and DISPOSE mail
+-- use this same policy boundary so realm/binding rules cannot drift apart.
+WGR_TRANSPORT_MAIL_OR_WBK = "MAIL_OR_WBK"
+WGR_TRANSPORT_WBK_ONLY = "WBK_ONLY"
+
+function WGRGetGearTransportPolicy(
+    binding,
+    destinationIdentity
+)
+    local normalized =
+        string.upper(
+            tostring(binding or "")
+        )
+
+    if normalized ~= "WARBAND"
+        and normalized ~= "BOE"
+    then
+        return nil
+    end
+
+    local offRealm =
+        destinationIdentity
+        and WGRDataIsOffRealmRoutingIdentity
+        and WGRDataIsOffRealmRoutingIdentity(destinationIdentity)
+        or false
+
+    -- A fresh Mail/To Do scan can run while the native character provider is
+    -- still settling.  Do not let an explicit canonical Name-Realm identity
+    -- temporarily collapse to same-realm merely because the provider cannot
+    -- answer yet.  The canonical realm suffix is already sufficient to make
+    -- this transport-only decision.
+    if not offRealm
+        and destinationIdentity
+    then
+        local rawIdentity =
+            tostring(destinationIdentity)
+        local explicitRealm =
+            rawIdentity:match("^[^-]+%-(.+)$")
+
+        if explicitRealm
+            and explicitRealm ~= ""
+        then
+            local function NormalizeRealm(value)
+                return string.lower(
+                    tostring(value or "")
+                    :gsub("[^%w]", "")
+                )
+            end
+
+            local wantedRealm =
+                NormalizeRealm(explicitRealm)
+            local currentRealm =
+                GetRealmName
+                and NormalizeRealm(GetRealmName())
+                or ""
+            local normalizedCurrentRealm =
+                GetNormalizedRealmName
+                and NormalizeRealm(GetNormalizedRealmName())
+                or ""
+
+            if wantedRealm ~= ""
+                and (
+                    (currentRealm ~= "" and wantedRealm ~= currentRealm)
+                    and (normalizedCurrentRealm == "" or wantedRealm ~= normalizedCurrentRealm)
+                )
+            then
+                offRealm = true
+            end
+        end
+    end
+
+    if normalized == "BOE"
+        and offRealm
+    then
+        return WGR_TRANSPORT_WBK_ONLY
+    end
+
+    return WGR_TRANSPORT_MAIL_OR_WBK
+end
+
+function WGRGearTransportAllowsMail(
+    binding,
+    destinationIdentity
+)
+    return
+        WGRGetGearTransportPolicy(
+            binding,
+            destinationIdentity
+        )
+        == WGR_TRANSPORT_MAIL_OR_WBK
 end
 
 function WGRItemIsCosmetic(

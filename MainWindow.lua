@@ -205,17 +205,21 @@ function WGRMailRecordSend(
     local tracking =
         WGRMailTrackingTable()
 
-    local key =
-        string.lower(
-            recipient
-        )
+    local key, canonical = nil, nil
+    if WGRDataGetCanonicalCharacterKey then
+        key, canonical = WGRDataGetCanonicalCharacterKey(recipient)
+    end
+    if not key then
+        key = string.lower(tostring(recipient))
+        canonical = canonical or recipient
+    end
 
     local entry =
         tracking[key]
 
     if not entry then
         entry = {
-            name = recipient,
+            name = canonical or recipient,
             sends = {},
         }
 
@@ -224,7 +228,7 @@ function WGRMailRecordSend(
     end
 
     entry.name =
-        recipient
+        canonical or recipient
 
     table.insert(
         entry.sends,
@@ -232,7 +236,9 @@ function WGRMailRecordSend(
             timestamp =
                 time(),
             sender =
-                UnitName(
+                WGRDataGetCurrentCharacterCanonicalIdentity
+                and WGRDataGetCurrentCharacterCanonicalIdentity()
+                or UnitName(
                     "player"
                 ),
         }
@@ -251,17 +257,23 @@ function WGRMailMarkChecked(
     local tracking =
         WGRMailTrackingTable()
 
-    local key =
-        string.lower(
-            recipient
-        )
+    local existing, key = nil, nil
+    if WGRDataGetCharacterMapValue then
+        existing, key =
+            WGRDataGetCharacterMapValue(tracking, recipient, true)
+    else
+        key = string.lower(tostring(recipient))
+        existing = tracking[key]
+    end
 
     local existed =
-        tracking[key]
-        ~= nil
+        existing ~= nil
 
-    tracking[key] =
-        nil
+    if WGRDataClearCharacterMapValue then
+        WGRDataClearCharacterMapValue(tracking, recipient)
+    elseif key then
+        tracking[key] = nil
+    end
 
     if existed
         and WGRAddRecentActivity
@@ -271,19 +283,15 @@ function WGRMailMarkChecked(
 
         if pending
             and pending.character
-            and string.lower(
-                tostring(
-                    pending.character
-                )
-            ) == string.lower(
-                tostring(
-                    recipient
-                )
+            and (
+                WGRDataCharactersEqual
+                and WGRDataCharactersEqual(pending.character, recipient)
+                or string.lower(tostring(pending.character)) == string.lower(tostring(recipient))
             )
         then
             if not pending.activityLogged then
                 WGRAddRecentActivity(
-                    tostring(recipient)
+                    tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(recipient) or recipient)
                     .. " retrieved "
                     .. tostring(
                         pending.itemCount
@@ -317,7 +325,7 @@ function WGRMailMarkChecked(
                 nil
         else
             WGRAddRecentActivity(
-                tostring(recipient)
+                tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(recipient) or recipient)
                 .. " retrieved routed mail.",
                 "MAIL_RETRIEVED"
             )
@@ -559,11 +567,32 @@ local function WGRNormalizeMailName(
     )
 end
 
+local function WGRCanonicalMailSenderKey(name, recipientIdentity)
+    if not name then return nil end
+
+    local canonical =
+        WGRDataResolveMailboxCharacterIdentity
+        and WGRDataResolveMailboxCharacterIdentity(name, recipientIdentity)
+        or (
+            WGRDataGetCanonicalCharacterIdentity
+            and WGRDataGetCanonicalCharacterIdentity(name)
+            or name
+        )
+
+    if not canonical or tostring(canonical) == "" then
+        return nil
+    end
+
+    return string.lower(tostring(canonical))
+end
+
 function WGRMailSenderIsTrackedForCurrent(
     sender
 )
     local currentName =
-        UnitName("player")
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
 
     if not currentName
         or not sender
@@ -574,23 +603,24 @@ function WGRMailSenderIsTrackedForCurrent(
     local tracking =
         WGRMailTrackingTable()
 
-    local entry =
-        tracking[
-            string.lower(
-                currentName
-            )
-        ]
+    local entry = nil
+    if WGRDataGetCharacterMapValue then
+        entry = select(1, WGRDataGetCharacterMapValue(tracking, currentName, true))
+    else
+        entry = tracking[string.lower(tostring(currentName))]
+    end
 
     if not entry then
         return false
     end
 
-    local normalizedSender =
-        WGRNormalizeMailName(
-            sender
+    local senderKey =
+        WGRCanonicalMailSenderKey(
+            sender,
+            currentName
         )
 
-    if not normalizedSender then
+    if not senderKey then
         return false
     end
 
@@ -603,9 +633,10 @@ function WGRMailSenderIsTrackedForCurrent(
         if type(sendRecord)
             == "table"
             and sendRecord.sender
-            and WGRNormalizeMailName(
-                sendRecord.sender
-            ) == normalizedSender
+            and WGRCanonicalMailSenderKey(
+                sendRecord.sender,
+                currentName
+            ) == senderKey
         then
             return true
         end
@@ -637,8 +668,9 @@ local function WGRMailExpectedSenderCounts(
             == "table"
         then
             local sender =
-                WGRNormalizeMailName(
-                    sendRecord.sender
+                WGRCanonicalMailSenderKey(
+                    sendRecord.sender,
+                    entry.name
                 )
 
             if sender then
@@ -674,7 +706,9 @@ local WGRMailUpdateTrackerFrame
 
 function WGRMailBeginInboxSession()
     local currentName =
-        UnitName(
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName(
             "player"
         )
 
@@ -685,12 +719,12 @@ function WGRMailBeginInboxSession()
     local tracking =
         WGRMailTrackingTable()
 
-    local entry =
-        tracking[
-            string.lower(
-                currentName
-            )
-        ]
+    local entry = nil
+    if WGRDataGetCharacterMapValue then
+        entry = select(1, WGRDataGetCharacterMapValue(tracking, currentName, true))
+    else
+        entry = tracking[string.lower(tostring(currentName))]
+    end
 
     if not entry then
         return
@@ -717,7 +751,9 @@ local function WGRMailScanTrackedInbox()
     end
 
     local currentName =
-        UnitName(
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName(
             "player"
         )
 
@@ -731,13 +767,14 @@ local function WGRMailScanTrackedInbox()
     local tracking =
         WGRMailTrackingTable()
 
-    local key =
-        string.lower(
-            currentName
-        )
-
-    local entry =
-        tracking[key]
+    local entry, key = nil, nil
+    if WGRDataGetCharacterMapValue then
+        entry, key =
+            WGRDataGetCharacterMapValue(tracking, currentName, true)
+    else
+        key = string.lower(tostring(currentName))
+        entry = tracking[key]
+    end
 
     if not entry then
         WGRMailDebug(
@@ -759,9 +796,14 @@ local function WGRMailScanTrackedInbox()
     local itemAwareTracking =
         WarboundGearRouterDB
         and WarboundGearRouterDB.mailGearTracking
-    local itemAwareEntry =
-        itemAwareTracking
-        and itemAwareTracking[key]
+    local itemAwareEntry = nil
+    if itemAwareTracking then
+        if WGRDataGetCharacterMapValue then
+            itemAwareEntry = select(1, WGRDataGetCharacterMapValue(itemAwareTracking, currentName, true))
+        else
+            itemAwareEntry = itemAwareTracking[key]
+        end
+    end
 
     if itemAwareEntry
         and type(itemAwareEntry.items) == "table"
@@ -875,8 +917,9 @@ local function WGRMailScanTrackedInbox()
             )
         do
             if type(sendRecord) == "table"
-                and WGRNormalizeMailName(
-                    sendRecord.sender
+                and WGRCanonicalMailSenderKey(
+                    sendRecord.sender,
+                    currentName
                 )
             then
                 local sendTimestamp =
@@ -948,8 +991,9 @@ local function WGRMailScanTrackedInbox()
             )
 
         local normalizedSender =
-            WGRNormalizeMailName(
-                sender
+            WGRCanonicalMailSenderKey(
+                sender,
+                currentName
             )
 
         local senderExpected =
@@ -1240,10 +1284,10 @@ local function WGRGetRosterClassName(
     end
 
     if character
-        and DataStore.GetCharacterClass
+        and WGRDataProviderHas("GetCharacterClass")
     then
         local className =
-            DataStore:GetCharacterClass(
+            WGRDataGetCharacterClass(
                 character
             )
 
@@ -1333,7 +1377,11 @@ local function WGRMailReminderText(
     do
         table.insert(
             lines,
-            entry.name
+            tostring(
+                WGRDataFormatCharacterDisplayName
+                and WGRDataFormatCharacterDisplayName(entry.name)
+                or entry.name
+            )
                 .. " - "
                 .. WGRMailFormatRemaining(
                     entry.remaining
@@ -1457,12 +1505,12 @@ local function WGRTodoLatestMailSendToken(
     local tracking =
         WGRMailTrackingTable()
 
-    local entry =
-        tracking[
-            string.lower(
-                tostring(name)
-            )
-        ]
+    local entry = nil
+    if WGRDataGetCharacterMapValue then
+        entry = select(1, WGRDataGetCharacterMapValue(tracking, name, true))
+    else
+        entry = tracking[string.lower(tostring(name))]
+    end
 
     if not entry
         or type(entry.sends)
@@ -1523,7 +1571,7 @@ function WGRRestoreDisposeTodoAfterManualScan(source)
     end
     if not (WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled
         and WGRStorageCleanupCountCurrentMarked) then return 0 end
-    local character=UnitName and UnitName('player')
+    local character=WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or (UnitName and UnitName('player'))
     if not character or character=='' then return 0 end
     InitializeDatabase()
     local dismissed=WarboundGearRouterDB.todoDismissals
@@ -1554,6 +1602,16 @@ local function WGRTodoSelectedSpecs(
         GetRememberedSpec(
             characterName
         )
+
+    -- Initialization requires an actually usable specialization. Characters
+    -- below level 10 legitimately have no specialization yet, and characters
+    -- whose level is still unknown may also be below the unlock threshold.
+    -- Keep their configured ALL/CUSTOM routing intent active, but never create
+    -- an impossible Initialize reminder until WBGR knows they are level 10+.
+    local level = WGRDataGetCharacterLevel and WGRDataGetCharacterLevel(character) or nil
+    if not tonumber(level) or tonumber(level) < 10 then
+        return {}
+    end
 
     local classToken =
         remembered
@@ -1661,23 +1719,30 @@ local function WGRTodoMissingSpecs(
     end
 
     local key =
-        string.lower(
-            tostring(
-                characterName
-            )
-        )
+        WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(tostring(characterName))
 
-    local baselines =
-        WarboundGearRouterDB.specWeaponBaselines[
-            key
-        ]
-        or {}
+    local baselines = nil
+    if WGRDataGetCharacterMapValue then
+        baselines = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines,
+            characterName,
+            true
+        )
+    else
+        baselines = WarboundGearRouterDB.specWeaponBaselines[key]
+    end
+    baselines = baselines or {}
 
     local missing = {}
 
     for _, spec
         in ipairs(selected)
     do
+        if not spec or not spec.id or not spec.name or tostring(spec.name) == "" then
+            -- Never emit a malformed "Initialize" task such as "switch to ,".
+        else
         local baseline =
             baselines[
                 tostring(spec.id)
@@ -1727,16 +1792,27 @@ local function WGRTodoMissingSpecs(
             end
         end
 
-        local acceptedIncomplete =
-            WarboundGearRouterDB.acceptedIncompleteWeaponBaselines
-            and WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key]
-            and WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key][tostring(spec.id)] == true
+        local acceptedByCharacter = nil
+        if WarboundGearRouterDB.acceptedIncompleteWeaponBaselines then
+            if WGRDataGetCharacterMapValue then
+                acceptedByCharacter = WGRDataGetCharacterMapValue(
+                    WarboundGearRouterDB.acceptedIncompleteWeaponBaselines,
+                    characterName,
+                    true
+                )
+            else
+                acceptedByCharacter = WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key]
+            end
+        end
+        local acceptedIncomplete = acceptedByCharacter
+            and acceptedByCharacter[tostring(spec.id)] == true
 
         if not routingReady and not acceptedIncomplete then
             missing[
                 #missing + 1
             ] =
                 spec
+        end
         end
     end
 
@@ -1748,17 +1824,21 @@ local function WGRTodoSpecDismissKey(
     missing
 )
     local key =
-        string.lower(
-            tostring(
-                characterName
-            )
-        )
+        WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(tostring(characterName))
 
-    local attempts =
-        WarboundGearRouterDB.todoSpecAttempts[
-            key
-        ]
-        or {}
+    local attempts = nil
+    if WGRDataGetCharacterMapValue then
+        attempts = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.todoSpecAttempts,
+            characterName,
+            true
+        )
+    else
+        attempts = WarboundGearRouterDB.todoSpecAttempts[key]
+    end
+    attempts = attempts or {}
 
     local parts = {}
 
@@ -1830,7 +1910,11 @@ local function WGRTodoBuildList()
                 character =
                     entry.name,
                 title =
-                    tostring(entry.name)
+                    tostring(
+                        WGRDataFormatCharacterDisplayName
+                        and WGRDataFormatCharacterDisplayName(entry.name)
+                        or entry.name
+                    )
                     .. " — Retrieve Mail",
                 detail =
                     "WBGR gear is waiting in the mailbox.",
@@ -1909,7 +1993,7 @@ local function WGRTodoBuildList()
                     character =
                         characterName,
                     title =
-                        tostring(characterName)
+                        tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                         .. " — Initialize "
                         .. table.concat(
                             names,
@@ -1917,7 +2001,7 @@ local function WGRTodoBuildList()
                         ),
                     detail =
                         "Log onto "
-                        .. tostring(characterName)
+                        .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                         .. ", switch to "
                         .. (
                             plural
@@ -1944,16 +2028,20 @@ local function WGRTodoBuildList()
         )
     do
         local key =
-            string.lower(
-                tostring(
-                    characterName
-                )
-            )
+            WGRDataGetCanonicalCharacterKey
+            and WGRDataGetCanonicalCharacterKey(characterName)
+            or string.lower(tostring(characterName))
 
-        local snapshot =
-            WarboundGearRouterDB.todoGearSnapshots[
-                key
-            ]
+        local snapshot = nil
+        if WGRDataGetCharacterMapValue then
+            snapshot = WGRDataGetCharacterMapValue(
+                WarboundGearRouterDB.todoGearSnapshots,
+                characterName,
+                true
+            )
+        else
+            snapshot = WarboundGearRouterDB.todoGearSnapshots[key]
+        end
 
         if snapshot then
             local bagCount =
@@ -1965,6 +2053,18 @@ local function WGRTodoBuildList()
             local pbkCount =
                 tonumber(
                     snapshot.personalBankSendCount
+                )
+                or 0
+
+            local bagWarbandOnlyCount =
+                tonumber(
+                    snapshot.bagWarbandOnlyCount
+                )
+                or 0
+
+            local pbkWarbandOnlyCount =
+                tonumber(
+                    snapshot.personalBankWarbandOnlyCount
                 )
                 or 0
 
@@ -1997,7 +2097,7 @@ local function WGRTodoBuildList()
                         count =
                             bagCount,
                         title =
-                            tostring(characterName)
+                            tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                             .. " — Send "
                             .. tostring(bagCount)
                             .. " Item"
@@ -2031,6 +2131,47 @@ local function WGRTodoBuildList()
                 end
             end
 
+            if bagWarbandOnlyCount > 0 then
+                local dismissKey =
+                    "WBK_ONLY_BAGS:"
+                    .. key
+                    .. ":"
+                    .. tostring(
+                        snapshot.scanID
+                        or 0
+                    )
+
+                if not WGRTodoIsDismissed(
+                    dismissKey
+                )
+                then
+                    todo[#todo + 1] = {
+                        kind = "WBK_ONLY_BAGS",
+                        priority = 3,
+                        sortValue = priority[key] or 9999,
+                        character = characterName,
+                        count = bagWarbandOnlyCount,
+                        title =
+                            tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
+                            .. " — Move "
+                            .. tostring(bagWarbandOnlyCount)
+                            .. " BoE Item"
+                            .. (bagWarbandOnlyCount == 1 and "" or "s")
+                            .. " to WBK (BAG)",
+                        detail =
+                            tostring(bagWarbandOnlyCount)
+                            .. " BoE item"
+                            .. (bagWarbandOnlyCount == 1 and " is" or "s are")
+                            .. " routed to an off-realm character and cannot be mailed cross-realm."
+                            .. "\nDeposit "
+                            .. (bagWarbandOnlyCount == 1 and "it" or "them")
+                            .. " into the Warband Bank.",
+                        dismissKey = dismissKey,
+                        action = "WBK_ONLY_BAGS",
+                    }
+                end
+            end
+
             if pbkCount > 0 then
                 local dismissKey =
                     "SEND_PBK:"
@@ -2060,7 +2201,7 @@ local function WGRTodoBuildList()
                         count =
                             pbkCount,
                         title =
-                            tostring(characterName)
+                            tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                             .. " — Send "
                             .. tostring(pbkCount)
                             .. " Item"
@@ -2093,23 +2234,78 @@ local function WGRTodoBuildList()
                     }
                 end
             end
+
+            if pbkWarbandOnlyCount > 0 then
+                local dismissKey =
+                    "WBK_ONLY_PBK:"
+                    .. key
+                    .. ":"
+                    .. tostring(
+                        snapshot.scanID
+                        or 0
+                    )
+
+                if not WGRTodoIsDismissed(
+                    dismissKey
+                )
+                then
+                    todo[#todo + 1] = {
+                        kind = "WBK_ONLY_PBK",
+                        priority = 3,
+                        sortValue = priority[key] or 9999,
+                        character = characterName,
+                        count = pbkWarbandOnlyCount,
+                        title =
+                            tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
+                            .. " — Move "
+                            .. tostring(pbkWarbandOnlyCount)
+                            .. " BoE Item"
+                            .. (pbkWarbandOnlyCount == 1 and "" or "s")
+                            .. " to WBK (PBK)",
+                        detail =
+                            tostring(pbkWarbandOnlyCount)
+                            .. " BoE item"
+                            .. (pbkWarbandOnlyCount == 1 and " is" or "s are")
+                            .. " routed to an off-realm character and cannot be mailed cross-realm."
+                            .. "\nMove "
+                            .. (pbkWarbandOnlyCount == 1 and "it" or "them")
+                            .. " directly from Personal Bank to the Warband Bank.",
+                        dismissKey = dismissKey,
+                        action = "WBK_ONLY_PBK",
+                    }
+                end
+            end
         end
     end
 
-    -- v0.68p: disposal mail has its own in-transit ledger, independent of
-    -- ordinary gear mail and of Removed/Ignored roster membership.
+    -- v0.68p/v0.73v: disposal mail has its own transfer ledger, independent
+    -- of ordinary gear mail and Removed/Ignored roster membership. A mailbox
+    -- session that proves the tracked message is ABSENT changes the task to a
+    -- manual-resolution state; absence alone never pretends receipt occurred.
     if WGRDisposalMailPendingList then
         for _,pending in ipairs(WGRDisposalMailPendingList()) do
-            local key='DISPOSE_MAIL:'..string.lower(pending.name)..':'..
+            local stateToken=pending.needsResolution and 'RESOLVE' or 'RETRIEVE'
+            local key='DISPOSE_MAIL:'..stateToken..':'..string.lower(pending.name)..':'..
                 tostring(pending.token or pending.oldest)
             if not WGRTodoIsDismissed(key) then
-            todo[#todo+1]={kind='DISPOSAL_MAIL_RETRIEVE',priority=1,
-                sortValue=pending.oldest,character=pending.name,count=pending.count,
-                title=pending.name..' — Retrieve '..pending.count..' DISPOSE Mail Item'..
-                    (pending.count==1 and '' or 's'),
-                detail='DISPOSE gear is still tracked in the mail. Collect it into Bags so WBGR can verify the new physical copies; it is not yet sold or disenchanted.'..
-                    (pending.returned and '\nReturned disposal mail may be waiting on the original sender.' or ''),
-                dismissKey=key}
+                if pending.needsResolution then
+                    todo[#todo+1]={kind='DISPOSAL_MAIL_RESOLVE',priority=1,
+                        sortValue=pending.oldest,character=pending.name,count=pending.count,
+                        disposalMailBatchIds=pending.batchIds,
+                        title=tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(pending.name) or pending.name)..' — Resolve '..pending.count..' DISPOSE Mail Record'..
+                            (pending.count==1 and '' or 's'),
+                        detail='WBGR still has DISPOSE transfer records, but the tracked mail is no longer in this mailbox. If you already retrieved or otherwise handled these items, confirm Resolve to close the stale records. No physical item will be changed.',
+                        dismissKey=key}
+                else
+                    todo[#todo+1]={kind='DISPOSAL_MAIL_RETRIEVE',priority=1,
+                        sortValue=pending.oldest,character=pending.name,count=pending.count,
+                        disposalMailBatchIds=pending.batchIds,
+                        title=tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(pending.name) or pending.name)..' — Retrieve '..pending.count..' DISPOSE Mail Item'..
+                            (pending.count==1 and '' or 's'),
+                        detail=tostring(pending.count)..' DISPOSE item'..(pending.count==1 and ' is' or 's are')..' waiting in the mail.'..
+                            (pending.returned and '\nReturned disposal mail may be waiting on the original sender.' or ''),
+                        dismissKey=key}
+                end
             end
         end
     end
@@ -2121,7 +2317,8 @@ local function WGRTodoBuildList()
     if WGRDisposalMailPendingList then
         local pendingOwners={}
         for _,group in ipairs(WGRDisposalMailPendingList()) do
-            pendingOwners[string.lower(group.name)]=group.count
+            local key=string.lower(group.name)
+            pendingOwners[key]=(pendingOwners[key] or 0)+(group.count or 0)
         end
         for _,task in ipairs(todo) do
             if task.kind=='SEND_BAGS' and task.character and
@@ -2138,24 +2335,92 @@ local function WGRTodoBuildList()
     -- character. A closed PBK or offline alt is not assumed empty or fresh.
     if WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled
         and WGRStorageCleanupCountCurrentMarked then
-        local playerName=UnitName and UnitName('player')
+        local playerName=WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or (UnitName and UnitName('player'))
         -- DISPOSE tasks are not routing tasks: an intentionally Removed
         -- disposal alt still needs to complete its manually chosen disposal.
         if playerName then
+            local disposeSettings=WGRStorageCleanupGetSettings()
+            local playerDisplay=tostring(WGRDataFormatCharacterDisplayName and
+                WGRDataFormatCharacterDisplayName(playerName) or playerName)
+            local function DisposalTarget(binding)
+                local key=binding=='WARBAND' and 'warboundRecipient' or
+                    (binding=='BOE' and 'boeRecipient' or nil)
+                local target=key and disposeSettings and disposeSettings[key] or nil
+                if target=='CURRENT' then target=playerName end
+                return target
+            end
             for _,where in ipairs({{'BAGS','BAG'},{'PERSONAL_BANK','PBK'}}) do
-                local count,signature=WGRStorageCleanupCountCurrentMarked(where[1])
+                local total,signature,bindingCounts,bindingRecords=
+                    WGRStorageCleanupCountCurrentMarked(where[1])
+                if total>0 then
+                    -- v0.73bj: DISPOSE uses the same binding/destination
+                    -- transport policy as normal routed gear. Split the To Do
+                    -- by binding whenever the available movement differs so an
+                    -- off-realm BoE can never be presented as mailable.
+                    for _,binding in ipairs({'WARBAND','BOE','UNKNOWN'}) do
+                        local count=tonumber(bindingCounts and bindingCounts[binding]) or 0
+                        if count>0 then
+                            local target=DisposalTarget(binding)
+                            local transport=(binding~='UNKNOWN' and target and
+                                WGRGetGearTransportPolicy and
+                                WGRGetGearTransportPolicy(binding,target)) or nil
+                            local bindingLabel=binding=='WARBAND' and 'Warbound' or
+                                (binding=='BOE' and 'BoE' or '')
+                            local locationLabel=where[2]=='BAG' and 'Bags' or 'Personal Bank'
+                            local title
+                            if binding=='BOE' and transport==WGR_TRANSPORT_WBK_ONLY then
+                                title=playerDisplay..' — Move '..count..' DISPOSE BoE Item'..
+                                    (count==1 and '' or 's')..' to WBK ('..
+                                    (where[2]=='BAG' and 'BAG' or 'PBK')..')'
+                            else
+                                title=playerDisplay..' — Dispose '..count..
+                                    (bindingLabel~='' and (' '..bindingLabel) or '')..
+                                    ' Item'..(count==1 and '' or 's')..' ('..locationLabel..')'
+                            end
+                            local dismissKey='DISPOSE:'..playerName..':'..where[2]..':'..
+                                binding..':'..tostring(signature or total)
+                            if not WGRTodoIsDismissed(dismissKey) then
+                                todo[#todo+1]={kind='DISPOSE_GEAR',action='DISPOSE_GEAR',
+                                    priority=4,sortValue=0,character=playerName,count=count,
+                                    disposeSource=where[2],disposeBinding=binding,
+                                    disposeRecipient=target,disposeTransport=transport,
+                                    disposeBindingCounts=bindingCounts,
+                                    disposeBindingRecords=bindingRecords and bindingRecords[binding] or nil,
+                                    title=title,
+                                    detail=(count==1 and '1 item is marked DISPOSE.' or tostring(count)..' items are marked DISPOSE.')..
+                                        '\nOpen Gear Finder to review or Undispose '..(count==1 and 'it.' or 'them.'),
+                                    dismissKey=dismissKey,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        -- v0.73v: WBK DISPOSE copies are shared storage, so attribute the To Do
+        -- to the configured disposal recipient for the item's live binding.
+        -- Report only exact marked copies while the WBK is actually open.
+        if WGRStorageCleanupWarbandDisposeTodoGroups then
+            for _,group in ipairs(WGRStorageCleanupWarbandDisposeTodoGroups()) do
+                local count=tonumber(group.count) or 0
                 if count>0 then
-                    -- A dismissal is for this exact group of GUID-marked
-                    -- physical copies. New copies restore a new reminder;
-                    -- neither dismissal nor display changes their marks.
-                    local dismissKey='DISPOSE:'..playerName..':'..where[2]..':'..
-                        tostring(signature or count)
+                    local binding=group.binding
+                    local bindingLabel=binding=='WARBAND' and 'Warbound' or
+                        (binding=='BOE' and 'BoE' or '')
+                    local dismissKey='DISPOSE:'..tostring(group.name)..':WBK:'..
+                        tostring(binding or 'UNKNOWN')..':'..tostring(group.signature or count)
                     if not WGRTodoIsDismissed(dismissKey) then
                         todo[#todo+1]={kind='DISPOSE_GEAR',action='DISPOSE_GEAR',
-                            priority=3,sortValue=0,character=playerName,count=count,
-                            disposeSource=where[2],
-                            title=playerName..' — Dispose '..count..' Item'..(count==1 and '' or 's')..' ('..(where[2]=='BAG' and 'Bags' or 'Personal Bank')..')',
-                            detail=(count==1 and '1 item is marked DISPOSE.' or tostring(count)..' items are marked DISPOSE.')..'\nOpen Gear Finder to review or Undispose '..(count==1 and 'it.' or 'them.'),
+                            priority=4,sortValue=0,character=group.name,count=count,
+                            disposeSource='WBK',disposeBinding=binding,
+                            disposeWbkLive=group.liveObserved and true or false,
+                            disposeWbkRecords=group.liveObserved and group.records or nil,
+                            title=tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(group.name) or group.name)..' — Retrieve '..count..' DISPOSE '..
+                                (bindingLabel~='' and (bindingLabel..' ') or '')..'Item'..
+                                (count==1 and '' or 's')..' (WBK)',
+                            detail=(count==1 and ('1 '..(bindingLabel~='' and (bindingLabel..' ') or '')..'item marked DISPOSE is waiting in the Warband Bank.') or
+                                tostring(count)..' '..(bindingLabel~='' and (bindingLabel..' ') or '')..'items marked DISPOSE are waiting in the Warband Bank.')..
+                                '\nMove '..(count==1 and 'it' or 'them')..' to Bags when ready.',
                             dismissKey=dismissKey,
                         }
                     end
@@ -2271,27 +2536,18 @@ local function WGRTodoBuildList()
     table.sort(
         todo,
         function(a, b)
-            local currentCharacter =
-                UnitName("player")
-
             local aIsCurrent =
-                currentCharacter
-                and a.character
-                and string.lower(
-                    tostring(a.character)
-                )
-                == string.lower(
-                    tostring(currentCharacter)
+                a.character
+                and WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(
+                    a.character
                 )
 
             local bIsCurrent =
-                currentCharacter
-                and b.character
-                and string.lower(
-                    tostring(b.character)
-                )
-                == string.lower(
-                    tostring(currentCharacter)
+                b.character
+                and WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(
+                    b.character
                 )
 
             -- Pin current-character work only for the default Urgency sort.
@@ -2418,7 +2674,9 @@ function WGRUpdateGearTodoSnapshot(
     bagSendCount,
     warbankCount,
     warbankObserved,
-    personalBankSendCount
+    personalBankSendCount,
+    bagWarbandOnlyCount,
+    personalBankWarbandOnlyCount
 )
     InitializeDatabase()
 
@@ -2434,15 +2692,21 @@ function WGRUpdateGearTodoSnapshot(
 
     if characterName then
         local key =
-            string.lower(
-                tostring(characterName)
-            )
+            WGRDataGetCanonicalCharacterKey
+            and WGRDataGetCanonicalCharacterKey(characterName)
+            or string.lower(tostring(characterName))
 
-        local previous =
-            WarboundGearRouterDB.todoGearSnapshots[
-                key
-            ]
-            or {}
+        local previous = nil
+        if WGRDataGetCharacterMapValue then
+            previous = WGRDataGetCharacterMapValue(
+                WarboundGearRouterDB.todoGearSnapshots,
+                characterName,
+                true
+            )
+        else
+            previous = WarboundGearRouterDB.todoGearSnapshots[key]
+        end
+        previous = previous or {}
 
         -- MailRuntime refreshes only carried BAG outgoing gear. When it does
         -- not provide a PBK value, retain the last PBK count observed by the
@@ -2468,23 +2732,40 @@ function WGRUpdateGearTodoSnapshot(
             )
             or 0
 
-        WarboundGearRouterDB.todoGearSnapshots[
-            key
-        ] = {
-            name =
-                characterName,
-            bagSendCount =
-                bagCount,
-            personalBankSendCount =
-                pbkCount,
-            sendCount =
-                bagCount
-                + pbkCount,
-            scanID =
-                scanID,
-            updated =
-                time(),
+        local bagWbkOnly
+        if bagWarbandOnlyCount ~= nil then
+            bagWbkOnly = tonumber(bagWarbandOnlyCount) or 0
+        else
+            bagWbkOnly = tonumber(previous.bagWarbandOnlyCount) or 0
+        end
+
+        local pbkWbkOnly
+        if personalBankWarbandOnlyCount ~= nil then
+            pbkWbkOnly = tonumber(personalBankWarbandOnlyCount) or 0
+        else
+            pbkWbkOnly = tonumber(previous.personalBankWarbandOnlyCount) or 0
+        end
+
+        local snapshot = {
+            name = characterName,
+            bagSendCount = bagCount,
+            personalBankSendCount = pbkCount,
+            bagWarbandOnlyCount = bagWbkOnly,
+            personalBankWarbandOnlyCount = pbkWbkOnly,
+            sendCount = bagCount + pbkCount + bagWbkOnly + pbkWbkOnly,
+            scanID = scanID,
+            updated = time(),
         }
+
+        if WGRDataSetCharacterMapValue then
+            WGRDataSetCharacterMapValue(
+                WarboundGearRouterDB.todoGearSnapshots,
+                characterName,
+                snapshot
+            )
+        else
+            WarboundGearRouterDB.todoGearSnapshots[key] = snapshot
+        end
     end
 
     if warbankObserved then
@@ -2551,11 +2832,14 @@ function WGRMailShowLoginReminder()
         -- on every login. A later WBGR send changes the token and therefore
         -- becomes eligible for reminders again.
         if not dismissed then
-            if currentName
-                and string.lower(
-                    entry.name
-                ) == string.lower(
+            if (
+                WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(entry.name)
+            )
+                or (
                     currentName
+                    and string.lower(tostring(entry.name))
+                        == string.lower(tostring(currentName))
                 )
             then
                 currentEntry =
@@ -2635,7 +2919,8 @@ end
 
 local function WGRShowMainTab(
     tabKey,
-    skipRemember
+    skipRemember,
+    skipContentRefresh
 )
     local frame =
         WGRMailTracker.frame
@@ -2658,6 +2943,13 @@ local function WGRShowMainTab(
         WarboundGearRouterDB.interface.lastMainTab =
             tabKey
     end
+
+    -- v0.73ab: When switching into To Do while the main window is already
+    -- visible, mailPage:SetShown(true) fires the page's OnShow handler,
+    -- which performs the full To Do rebuild. Remember the pre-switch state
+    -- so we do not immediately perform the same rebuild a second time below.
+    local mainWindowWasShown = frame:IsShown()
+    local mailPageWasShown = frame.mailPage:IsShown()
 
     frame.mailPage:SetShown(
         tabKey == "MAIL"
@@ -2722,15 +3014,22 @@ local function WGRShowMainTab(
     end
 
     if tabKey == "MAIL" then
-        WGRMailUpdateTrackerFrame()
+        -- v0.73as: selecting the preferred opening page happens while the
+        -- parent window is still hidden. Never rebuild To Do synchronously
+        -- inside the click that opens WBGR. A visible MAIL transition owns
+        -- its deferred dirty refresh through mailPage OnShow. Same-page
+        -- explicit callers still retain the mature immediate refresh path.
+        if not skipContentRefresh and mainWindowWasShown and mailPageWasShown then
+            WGRMailUpdateTrackerFrame()
+        end
 
     elseif tabKey == "GEAR_FINDER" then
-        WGRRefreshGearFinder(
-            frame
-        )
+        -- Gear Finder's page OnShow / active sub-view owns its refresh. The
+        -- old direct call here meant opening Gather/Search first paid for a
+        -- full Recommendations scan and then its own locator work.
 
     elseif tabKey == "ROSTER" then
-        if frame.UpdateRoster then
+        if not skipContentRefresh and frame.UpdateRoster then
             frame.UpdateRoster()
         end
 
@@ -2810,7 +3109,7 @@ if not StaticPopupDialogs["WGR_CONFIRM_UNDERMAX_ALL_SPECS"] then
 
                     local level =
                         character
-                        and DataStore:GetCharacterLevel(character)
+                        and WGRDataGetCharacterLevel(character)
                         or 0
 
                     if level > 0
@@ -3070,6 +3369,57 @@ local function WGRRosterWarbandHeldGearSummary()
     return summary
 end
 
+-- Roster-only display fitting. Keep canonical/state identity untouched; this
+-- helper shortens only the visible character-name portion when an off-realm
+-- suffix would overflow the roster name column.
+function WGRRosterSetFittedCharacterDisplayName(fontString, identity)
+    if not fontString then
+        return
+    end
+
+    local displayName = tostring(
+        WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(identity)
+        or identity
+        or ""
+    )
+
+    fontString:SetText(displayName)
+
+    local maxWidth = tonumber(fontString:GetWidth()) or 100
+    if fontString:GetStringWidth() <= maxWidth then
+        return
+    end
+
+    local characterPart, realmSuffix = displayName:match("^(.-)(%-[^%-]+)$")
+    if not characterPart then
+        characterPart = displayName
+        realmSuffix = ""
+    end
+
+    local function RemoveLastUTF8Character(text)
+        local byteIndex = #text
+        while byteIndex > 1 do
+            local byteValue = text:byte(byteIndex)
+            if not byteValue or byteValue < 128 or byteValue >= 192 then
+                break
+            end
+            byteIndex = byteIndex - 1
+        end
+        return text:sub(1, byteIndex - 1)
+    end
+
+    while characterPart ~= "" do
+        characterPart = RemoveLastUTF8Character(characterPart)
+        fontString:SetText(characterPart .. "…" .. realmSuffix)
+        if fontString:GetStringWidth() <= maxWidth then
+            return
+        end
+    end
+
+    fontString:SetText("…" .. realmSuffix)
+end
+
 local function WGRRosterHeldGearSummary(
     characterName
 )
@@ -3286,7 +3636,7 @@ local function WGRShowHeldGearTooltip(
     )
 
     GameTooltip:AddLine(
-        tostring(characterName)
+        tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
             .. " — Stored WBGR Gear",
         1.00,
         0.82,
@@ -3747,6 +4097,9 @@ local function WGRBuildAboutSubtabs(
             local frame = WGRMailTracker.frame
             WGRShowMainTab("SETTINGS")
             if frame and frame.ShowSettingsTab then frame.ShowSettingsTab("INTERFACE") end
+        end,
+        function()
+            WGRShowMainTab("ROSTER")
         end
     )
 
@@ -5109,8 +5462,8 @@ local function WGRBuildAboutSubtabs(
         workflowY,
         step4W,
         workflowH,
-        "4. Move Leftovers",
-        "Send onwards, store appropriately, or sell if not needed."
+        "4. Review Leftovers",
+        "Store, route, or clean up gear that is no longer needed."
     )
 
     routingY =
@@ -5471,7 +5824,7 @@ local function WGRBuildAboutSubtabs(
     AddGettingStartedSection(
         "OVERVIEW",
         "Getting Started",
-        "WBGR works best after you review your roster and a few basic routing settings. The steps below walk through a simple first-time setup. You do not need to configure every optional feature before you start using the addon.",
+        "WBGR works best after you review your roster and a few basic routing settings. The steps below walk through a simple first-time setup. WBGR learns characters as you log in. If you already use Altoholic/DataStore, available character information may be imported automatically. You do not need to configure every optional feature before you start using the addon.",
         nil,
         nil
     )
@@ -5527,14 +5880,14 @@ local function WGRBuildAboutSubtabs(
     AddGettingStartedSection(
         "WORKFLOW",
         "6. Follow the Recommended Workflow",
-        "A simple way to use WBGR is: first, check To Do and handle any mail or routed gear that needs attention. Next, use Recommendations to equip the upgrades WBGR has identified for the current character. Check Gather Gear if you want to look for additional usable gear stored elsewhere in the warband, and use Gear Search whenever you need to find where tracked gear is currently stored. After you equip or move gear, WBGR recalculates what should happen to the remaining items. Because routing can change as higher-priority characters improve, it usually makes sense to work through your roster from higher priority to lower priority.",
+        "A simple way to use WBGR is: first, check To Do and handle any mail or routed gear that needs attention. Next, use Recommendations to equip the upgrades WBGR has identified for the current character. Check Gather Gear if you want to look for additional usable gear stored elsewhere in the warband, and use Gear Search whenever you need to find where tracked gear is currently stored. After you equip or move gear, WBGR recalculates what should happen to the remaining items. Because routing can change as higher-priority characters improve, it usually makes sense to work through your roster from higher priority to lower priority. When you are ready to clear out older gear, use Storage Cleanup to review items your alts no longer need.",
         nil,
         nil
     )
 
     AddGettingStartedSection(
         "GEAR_FINDER",
-        "7. Use Gear Finder Recommendations",
+        "6. Use Gear Finder Recommendations",
         "Recommendations is the normal place to start when you are ready to equip an alt. WBGR shows the strongest currently available upgrades first. It also makes sure weapon recommendations are actually usable. If your spec needs two pieces, such as a one-handed weapon plus an off-hand or shield, WBGR waits until the full setup is available before recommending it. Check To Do first, then use Recommendations to work through the upgrades WBGR has identified.",
         "Open Recommendations",
         function()
@@ -5546,7 +5899,7 @@ local function WGRBuildAboutSubtabs(
 
     AddGettingStartedSection(
         "GATHER",
-        "8. Check Gather Gear When Needed",
+        "7. Check Gather Gear When Needed",
         "Gather Gear is a helpful follow-up when you want to look for other usable gear stored elsewhere in the warband. It is especially useful after changing specs, weapon needs, or roster priority. The results show gear the current character may be able to use. However, they do not mean every item shown is definitely an upgrade.",
         "Open Gather Gear",
         function()
@@ -5558,12 +5911,24 @@ local function WGRBuildAboutSubtabs(
 
     AddGettingStartedSection(
         "GEAR_SEARCH",
-        "9. Locate Gear with Gear Search",
+        "8. Locate Gear with Gear Search",
         "Gear Search is the warband-wide storage locator. Use it when you want to find where tracked gear is currently stored across Bags, Personal Bank, Warband Bank, or Mail. Gear Search tells you where an item currently is regardless of who it is being routed to.",
         "Open Gear Search",
         function()
             OpenGearFinderView(
                 "SEARCH"
+            )
+        end
+    )
+
+    AddGettingStartedSection(
+        "STORAGE_CLEANUP",
+        "9. Storage Cleanup (BETA)",
+        "Storage Cleanup helps you review gear and decide if it's still needed. Items marked for CLEAN UP are not needed for alts and can be disposed of (AH, disenchant, sell, etc).",
+        "Open Storage Cleanup",
+        function()
+            OpenGearFinderView(
+                "CLEANUP"
             )
         end
     )
@@ -5584,6 +5949,7 @@ local function WGRBuildAboutSubtabs(
         {"GEAR_FINDER", "Gear Finder"},
         {"GATHER", "Gather Gear"},
         {"GEAR_SEARCH", "Gear Search"},
+        {"STORAGE_CLEANUP", "Storage Cleanup (BETA)"},
     }
 
     UIDropDownMenu_SetText(
@@ -5654,99 +6020,95 @@ local function WGRBuildAboutSubtabs(
     local faqEntries = {
         {
             "1. What does WBGR actually do?",
-            "WBGR helps identify and route useful Warbound and Bind on Equip gear among the characters in your roster. It is especially useful for gearing alts and newly leveled characters. WBGR considers things such as item level, armor and weapon eligibility, primary stat, selected specs, weapon setup preferences, role-appropriate trinkets, and roster priority. It does not use stat weights, simulations, or secondary-stat optimization."
+            "WBGR helps identify and route useful Warbound and Bind-on-Equip gear among the characters in your roster. It is especially useful for gearing alts and newly leveled characters. WBGR evaluates which characters can use an item, who benefits from it most, and where the item should go next."
         },
         {
             "2. What do the different colors and statuses mean?",
-            "Upgrade (Gold) means the item is a strong current upgrade WBGR recommends. Potential Upgrade (Magenta) means the item may still be useful, but it is not the primary recommendation right now. Reserved (Blue) means the item is not an upgrade right now but may still be useful to a character later. Send Onwards (Red) means the current character should not keep the item and WBGR has another destination for it. Not Needed (Gray) means the item is not currently useful for routing or upgrading. CHECK means WBGR needs more information before it can make a final routing decision."
+            "Upgrade (Gold) means the item is a strong current upgrade WBGR recommends. Potential Upgrade (Magenta) means the item may still be useful, but it is not the primary recommendation right now. Reserved (Blue) means the item is not an upgrade right now but may still be useful to a character later. Send Onwards (Red) means the current character should not keep the item and WBGR has another destination for it. Not Needed (Gray) means the item is not currently useful for routing or upgrading. CHECK means WBGR needs more information before it can make a final routing decision. Logging into the affected character may allow WBGR to update the missing information and reevaluate the item."
         },
         {
             "3. What do BAG, PBK, WBK, and MAIL mean?",
             "BAG = Character Bags. PBK = Personal Bank. WBK = Warband Bank. MAIL = Mailbox. Gear Search shows where WBGR currently believes tracked gear is physically located."
         },
         {
-            "4. Why did an item change who it is being routed to?",
-            "Routing is dynamic. If a higher-priority character equips better gear, changes specs, initializes a missing setup, or otherwise stops needing an item, WBGR may route that same item to another character who can now make better use of it. This is normal and is one reason it usually makes sense to work through higher-priority characters first."
+            "4. How does WBGR decide who gets an item first?",
+            "WBGR first looks for characters who would get a large enough upgrade to meet your configured upgrade threshold. If nobody qualifies, it can still route the item as a smaller positive upgrade. If the item is not an upgrade right now but may still be useful later, WBGR can reserve it. When more than one character qualifies at the same level, your Roster Priority decides who gets it first."
         },
         {
-            "5. Why is an item marked CHECK?",
-            "CHECK means WBGR does not yet have enough information about one of the characters being considered. This usually means the character or one of its relevant specs has not been fully initialized yet. Log onto that character and make sure its gear and spec information is available to WBGR. The item will then be reevaluated."
+            "5. Why did an item change who it is being routed to?",
+            "Routing is dynamic and is recalculated as characters equip gear, change specs, or otherwise change what they need. An item may move to a different character after those changes, and leftovers can sometimes return to a higher-priority character after a stronger upgrade goes elsewhere. This is normal and is one reason it usually makes sense to work through higher-priority characters first."
         },
         {
-            "6. Why is Gear Finder not recommending an item that looks better?",
-            "Several things can affect a recommendation. The item may not meet the current upgrade threshold, another item may already be the stronger recommendation, the current Spec Mode may exclude the spec that could use it, weapon eligibility or Saved Setup may exclude it, a paired weapon setup may not yet be complete, or another character may currently have a stronger routing claim. Check Gather Gear if you want to see other gear the current character may be able to use."
-        },
-        {
-            "7. Why is an item in Gather Gear but not in Recommendations?",
-            "Recommendations shows upgrades WBGR currently recommends equipping. Gather Gear shows gear the current character may be able to use. Gather Gear is a compatibility locator, so not every result is necessarily an upgrade."
-        },
-        {
-            "8. Why does Saved Setup stop some weapons from being routed to my character?",
-            "Saved Setup limits weapon routing to the type of setup that character is using. For example, if a Mage is using a 2H weapon, Saved Setup can restrict that Mage to 2H weapons instead of also routing eligible 1H weapons and off-hands. If you want broader weapon routing, use All Eligible or configure Custom Weapons from the Roster."
-        },
-        {
-            "9. Why won't Gear Finder recommend just one half of a weapon setup?",
-            "Some specs need a complete setup to actually use the upgrade. Examples include 1H + Off-hand, 1H + Shield, Dual 1H, and Fury Dual 2H. WBGR waits until the required pieces are available before treating the setup as a complete recommendation."
-        },
-        {
-            "10. What does the upgrade threshold do?",
+            "6. What does the upgrade threshold do?",
             "The threshold determines what WBGR treats as a high-priority upgrade. For example, with a threshold of +10, an item at least 10 item levels better qualifies for the highest upgrade tier. Smaller upgrades are still useful. If nobody qualifies for the threshold tier, WBGR can still route an item as a smaller positive upgrade. The default threshold is in Settings > Routing, and individual characters can have custom thresholds from the Roster."
         },
         {
-            "11. What does Ignored mean on the Roster?",
-            "Ignored characters are excluded from normal routing decisions, but WBGR still tracks eligible gear stored on them. This makes Ignored useful for storage alts or other characters that you do not want receiving routed upgrades but that may hold extra gear you still want to find through Gear Search."
+            "7. Which Gear Finder tab should I use?",
+            "Recommendations answers: What should I equip? Gather Gear answers: What other usable gear could this character gather from elsewhere? Not every Gather Gear result is necessarily an upgrade. Gear Search answers: Where is tracked gear currently stored? Storage Cleanup (BETA) helps identify gear your alts no longer need so you can review it for cleanup or disposal."
         },
         {
-            "12. What are Ignored Items?",
-            "Ignored Items are specific pieces of gear that you have told WBGR not to consider for routing or recommendations. This is useful for items you want to keep for personal reasons, unusual builds, transmog, sentimental gear, or anything else you do not want WBGR trying to move or recommend. To ignore an item, right-click its item icon in Gear Finder > Recommendations, or hover over the item anywhere WoW provides an item tooltip and use /wbgr ignore. You can review all ignored items under Settings > Eligible Gear. To restore an item, click Unignore there or hover over it and use /wbgr unignore. Ignoring an item is different from setting a character to Ignored: an ignored item is excluded from WBGR's gear logic, while an Ignored character can still have its stored gear tracked."
+            "8. Why is Gear Finder not recommending an item that looks better?",
+            "Several things can affect a recommendation. The item may not meet the current upgrade threshold, another item may already be the stronger recommendation, the current Spec Mode may exclude the spec that could use it, weapon eligibility or your preferred weapon setup may exclude it, a paired weapon setup may not yet be complete, or another character may currently have a stronger routing claim. Check Gather Gear if you want to see other gear the current character may be able to use."
         },
         {
-            "13. Why is a Removed character still useful in WBGR?",
-            "Removed characters are excluded from normal routing, which makes the status useful for characters such as bank alts that you do not want participating in gearing decisions. If tracked gear later returns from a Removed character into tracked storage, WBGR can begin tracking it again."
+            "9. Why is an item in Gather Gear but not in Recommendations?",
+            "Recommendations shows upgrades WBGR currently recommends equipping. Gather Gear shows gear the current character may be able to use. Gather Gear is a compatibility locator, so not every result is necessarily an upgrade."
         },
         {
-            "14. Why is mail showing in Gear Search or To Do?",
-            "WBGR tracks qualifying gear while it is in the mail. If tracked gear is mailed to a tracked character, Gear Search can show it as MAIL and To Do can remind you to retrieve it. Once the item is collected, returned, or otherwise leaves tracked mail, WBGR updates the location when it can confirm the change."
+            "10. Why does Saved Setup stop some weapons from being routed to my character?",
+            "Saved Setup limits weapon routing to the type of setup that character is using. For example, if a Mage is using a 2H weapon, Saved Setup can restrict that Mage to 2H weapons instead of also routing eligible 1H weapons and off-hands. If you want broader weapon routing, use All Eligible or configure Custom Weapons from the Roster."
         },
         {
-            "15. Why does a Personal Bank To Do entry remain even when my bank is closed?",
-            "WBGR cannot see the current contents of a closed Personal Bank. It keeps the last known PBK information until the Personal Bank is opened again and can be checked. This prevents valid reminders from disappearing just because you logged in or reloaded."
+            "11. Why won't Gear Finder recommend just one half of a weapon setup?",
+            "Some specs need a complete setup to actually use the upgrade. Examples include 1H + Off-hand, 1H + Shield, Dual 1H, and Fury Dual 2H. WBGR waits until the required pieces are available before treating the setup as a complete recommendation."
         },
         {
-            "16. Should I use Recommendations, Gather Gear, or Gear Search?",
-            "Recommendations answers: What should I equip? Gather Gear answers: What else might this character be able to use? Gear Search answers: Where is this gear?"
-        },
-        {
-            "17. What should I do if WBGR seems out of date?",
-            "Open or rescan the relevant storage location if available. WBGR updates automatically as it observes Bags, Personal Bank, Warband Bank, Mail, and equipped gear, but some locations cannot be verified while they are closed or inaccessible."
-        },
-        {
-            "18. How does WBGR decide who gets an item first?",
-            "WBGR works through several levels of usefulness. First, it looks for characters who would get a large enough upgrade to meet your configured upgrade threshold. If nobody qualifies for that, WBGR can still route the item to someone who would get a smaller upgrade. If the item is not an upgrade right now but may still be useful later, WBGR can reserve it for a character who may need it. When more than one character qualifies at the same level, your Roster Priority decides who gets it first."
-        },
-        {
-            "19. How do I use the Gear Finder tabs?",
-            "Recommendations is the normal place to start when you are ready to equip the character you are playing. Gather Gear is a helpful follow-up when you want to look for other usable gear stored elsewhere in the warband, especially after changing specs, weapon needs, or roster priority. However, not every item shown in Gather Gear is necessarily an upgrade. Gear Search is the warband-wide storage locator for finding where tracked gear is currently stored."
-        },
-        {
-            "20. How does weapon routing work?",
-            "Weapons are handled a little differently because some specs depend on complete setups. WBGR respects your weapon eligibility settings and any saved weapon setup for the character. For combinations such as 1H + Off-hand, 1H + Shield, Dual 1H, or Fury Dual 2H, WBGR looks at the complete setup instead of treating one weapon by itself as a complete upgrade."
-        },
-        {
-            "21. How does trinket routing work?",
+            "12. How does trinket routing work?",
             "WBGR checks whether the new trinket would improve any of the character's selected specs. It compares it with the best trinkets that character already has and makes sure the new combination is actually usable. That includes checking spec restrictions and Unique-Equipped rules, so WBGR won't recommend a trinket that can't be equipped together with what the character already owns."
         },
         {
-            "22. What does WBGR look at when evaluating gear?",
-            "WBGR mainly looks at item level, whether a character can equip the item, primary-stat compatibility, selected specs, weapon setup preferences, and role-appropriate trinkets. WBGR does not use stat weights, simulations, or secondary-stat optimization."
+            "13. What does WBGR look at when evaluating gear?",
+            "WBGR mainly looks at item level, whether a character can equip the item, primary-stat compatibility, selected specs, weapon setup preferences, and role-appropriate trinkets. When similar items have the same item level, a gold star in Recommendations marks an item with an extra useful bonus compared with the similar choices shown beside it. The default bonus preference order is Socket > Leech > Speed > Avoidance > Indestructible. WBGR does not use stat weights, simulations, or secondary-stat optimization."
         },
         {
-            "23. Why did an item get sent back to a higher-priority character?",
-            "WBGR recalculates routing as characters equip upgrades. A higher-priority character can be skipped at first if someone else qualifies for a bigger upgrade tier. After that character equips an item, the leftovers may no longer qualify for that higher tier, so WBGR checks smaller upgrades again. At that point, the higher-priority character may become the best destination."
+            "14. What is the difference between Ignored and Removed characters?",
+            "Ignored characters do not receive routed upgrades, but WBGR can still track eligible gear stored on them. This is useful for storage alts or other characters you do not want receiving upgrades. Removed characters are excluded from normal routing and are useful for characters such as bank alts that you no longer want participating in WBGR. Removed characters can be restored later if needed."
         },
         {
-            "24. How are storage location and routing destination different?",
+            "15. What do Ignore, KEEP, and DISPOSE do?",
+            "Ignore removes a specific item from WBGR's routing and recommendation logic. KEEP protects a specific copy during Storage Cleanup even if WBGR would otherwise consider it excess. DISPOSE marks a specific copy as no longer needed so it can follow your configured disposal workflow. You can manage these choices from Gear Finder and Storage Cleanup, and ignored items can also be reviewed under Settings > Eligible Gear."
+        },
+        {
+            "16. Why do some character names show a realm?",
+            "WBGR only shows a realm label when it is needed to identify a character on another realm. Characters on your current realm are shown without a realm label."
+        },
+        {
+            "17. Why is mail showing in Gear Search or To Do?",
+            "WBGR tracks qualifying gear while it is in the mail. If tracked gear is mailed to a tracked character, Gear Search can show it as MAIL and To Do can remind you to retrieve it. Once the item is collected, returned, or otherwise leaves tracked mail, WBGR updates the location when it can confirm the change."
+        },
+        {
+            "18. Why do some off-realm items go through the Warband Bank instead of Mail?",
+            "Warbound gear can be mailed to characters on another realm. Regular Bind-on-Equip (BoE) gear cannot be mailed cross-realm, so WBGR routes those items through the Warband Bank instead."
+        },
+        {
+            "19. Why does a Personal Bank To Do entry remain even when my bank is closed?",
+            "WBGR cannot see the current contents of a closed Personal Bank. It keeps the last known PBK information until the Personal Bank is opened again and can be checked. This prevents valid reminders from disappearing just because you logged in or reloaded."
+        },
+        {
+            "20. Why are Warbound and Bind-on-Equip DISPOSE items shown separately?",
+            "Warbound and Bind-on-Equip gear can have different disposal options and destinations. WBGR keeps them separate so each type can follow the disposal method you configured for it."
+        },
+        {
+            "21. How are storage location and routing destination different?",
             "Gear Search tells you where WBGR currently believes an item is stored. Routing is separate: it decides where that item should go next. An item can stay in the same physical location while its routing destination changes."
+        },
+        {
+            "22. What should I do if WBGR seems out of date?",
+            "Open or rescan the relevant storage location if available. WBGR updates automatically as it observes Bags, Personal Bank, Warband Bank, Mail, and equipped gear, but some locations cannot be verified while they are closed or inaccessible."
+        },
+        {
+            "23. Do I need Altoholic or DataStore to use WBGR?",
+            "No. WBGR tracks its own character information. If Altoholic/DataStore are already installed, WBGR can use available character information to help populate its roster."
         },
     }
 
@@ -7229,6 +7591,34 @@ local function WGRMailCreateTrackerFrame()
         }
     end
 
+    -- v0.73aa: decide whether the already-counted DISPOSE Bag copies are on
+    -- their configured disposal character without rescanning Bags.
+    -- WGRStorageCleanupCountCurrentMarked() captured binding counts during the
+    -- same walk it already needed for the To Do count/signature. Unknown
+    -- binding remains conservative and keeps the transfer action available.
+    local function WGRTodoBagDisposeAlreadyAtDestination(settings,currentName,bindingCounts,markedCount)
+        markedCount=tonumber(markedCount) or 0
+        if markedCount<=0 or not (settings and settings.enabled) or
+            type(currentName)~='string' or currentName=='' or
+            type(bindingCounts)~='table' then
+            return false
+        end
+        local known=(tonumber(bindingCounts.WARBAND) or 0)+(tonumber(bindingCounts.BOE) or 0)
+        if known~=markedCount or (tonumber(bindingCounts.UNKNOWN) or 0)>0 then return false end
+        local function AtCurrent(settingKey,count)
+            if (tonumber(count) or 0)<=0 then return true end
+            local destination=settings[settingKey]
+            if destination=='CURRENT' then destination=currentName end
+            if WGRDataIsCurrentCharacter then
+                return WGRDataIsCurrentCharacter(destination)
+            end
+            return type(destination)=='string' and destination~='' and
+                string.lower(destination)==string.lower(currentName)
+        end
+        return AtCurrent('warboundRecipient',bindingCounts.WARBAND) and
+            AtCurrent('boeRecipient',bindingCounts.BOE)
+    end
+
     -- Choose an explicit DISPOSE binding for the To Do quick action.  The
     -- Mail Router itself prepares from the selected binding *after* switching
     -- to the Blizzard Send tab.  An earlier candidate scan can incorrectly
@@ -7240,10 +7630,14 @@ local function WGRMailCreateTrackerFrame()
             return nil,nil,'Storage Cleanup is OFF.'
         end
         local groups={}
-        if settings.warboundRecipient and settings.warboundRecipient~='CURRENT' then
+        if settings.warboundRecipient and settings.warboundRecipient~='CURRENT' and
+            (not WGRGearTransportAllowsMail or
+                WGRGearTransportAllowsMail('WARBAND',settings.warboundRecipient)) then
             groups[#groups+1]={'WARBAND',settings.warboundRecipient}
         end
-        if settings.boeRecipient and settings.boeRecipient~='CURRENT' then
+        if settings.boeRecipient and settings.boeRecipient~='CURRENT' and
+            (not WGRGearTransportAllowsMail or
+                WGRGearTransportAllowsMail('BOE',settings.boeRecipient)) then
             groups[#groups+1]={'BOE',settings.boeRecipient}
         end
         if #groups==0 then
@@ -7719,7 +8113,7 @@ local function WGRMailCreateTrackerFrame()
                     -- convenience is to prepare a mail draft for a configured
                     -- recipient when an actual mailbox is open.
                     row.action2:Hide()
-                elseif entry.kind=='DISPOSAL_MAIL_RETRIEVE' then
+                elseif entry.kind=='DISPOSAL_MAIL_RETRIEVE' or entry.kind=='DISPOSAL_MAIL_RESOLVE' then
                     row.urgency:SetTextColor(.85,.85,.85)
                 elseif entry.kind
                     == "MAIL_RETRIEVE"
@@ -7760,83 +8154,259 @@ local function WGRMailCreateTrackerFrame()
                 if entry.kind=='DISPOSE_GEAR' then
                     row.actionHelp:Hide()
                     row.action2:Hide()
-                    local isCurrent=currentName and entry.character and
-                        string.lower(tostring(currentName))==string.lower(tostring(entry.character))
-                    -- Keep To Do rendering cheap: don't enumerate Bags or
-                    -- run item eligibility scans until the user CLICKS.
-                    local settings=WGRStorageCleanupGetSettings and
-                        WGRStorageCleanupGetSettings()
-                    local configured=settings and ((settings.warboundRecipient and
-                        settings.warboundRecipient~='CURRENT') or
-                        (settings.boeRecipient and settings.boeRecipient~='CURRENT'))
-                    local bagTask=entry.disposeSource=='BAG'
-                    row.action:Show()
-                    row.action:SetText('Prepare Mail')
-                    row.action:SetEnabled((isCurrent and bagTask~=nil and configured and
-                        WGRMail and WGRMail.mailboxOpen and WGRMailPrepareDisposalDraft~=nil)
-                        and true or false)
-                    row.action:SetScript('OnEnter',nil)
-                    row.action:SetScript('OnLeave',nil)
-                    row.action:SetScript('OnClick',function()
-                        local nowSettings=WGRStorageCleanupGetSettings and
-                            WGRStorageCleanupGetSettings()
-                        local binding,target,reason=WGRTodoChooseDisposalMailGroup(
-                            nowSettings,WGRStorageCleanupNextDisposalMailGroup)
-                        if not binding then
-                            print('|cffffaa00WBGR:|r '..tostring(reason))
-                            if WGRMailOpenRouterManual and nowSettings and
-                                nowSettings.warboundRecipient~='CURRENT' and
-                                nowSettings.boeRecipient~='CURRENT' then
-                                WGRMailOpenRouterManual()
-                            end
-                            return
+                    local isCurrent=(WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(entry.character)) or
+                        (currentName and entry.character and
+                            string.lower(tostring(currentName))==string.lower(tostring(entry.character)))
+                    local wbkTask=entry.disposeSource=='WBK'
+                    if wbkTask then
+                        local wbkOpen=WGRGearFinderIsWarbandBankOpen and
+                            WGRGearFinderIsWarbandBankOpen()
+                        row.action:Hide()
+                        row.action:SetScript('OnEnter',nil)
+                        row.action:SetScript('OnLeave',nil)
+                        row.action:SetScript('OnClick',nil)
+                        if not isCurrent then
+                            row.detail:SetText(baseDetail..'\nLog onto '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.character) or entry.character)..' and open the Warband Bank to retrieve '..(entry.count==1 and 'it.' or 'them.'))
+                        elseif not wbkOpen then
+                            row.detail:SetText(baseDetail..'\nOpen the Warband Bank to retrieve '..(entry.count==1 and 'it.' or 'them.')..' This reminder is based on the last verified Warband Bank state.')
+                        elseif type(entry.disposeWbkRecords)=='table' and #entry.disposeWbkRecords>0 then
+                            row.action:Show()
+                            row.action:SetText('Move to Bags')
+                            row.action:Enable()
+                            row.action:SetScript('OnClick',function()
+                                if not (WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()) then return end
+                                if not ((WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(entry.character)) or
+                                    (currentName and entry.character and
+                                        string.lower(tostring(currentName))==string.lower(tostring(entry.character)))) then return end
+                                if WGRStorageCleanupMoveRecords then
+                                    local result=WGRStorageCleanupMoveRecords(entry.disposeWbkRecords,'BAGS')
+                                    if result and (tonumber(result.moved) or 0)>0 and WGRRefreshTodoPage then
+                                        WGRRefreshTodoPage()
+                                    end
+                                end
+                            end)
+                        else
+                            row.detail:SetText(baseDetail..'\nWBGR could not confirm the live marked copy. Close and reopen the Warband Bank to refresh this reminder.')
                         end
-                        if not WGRMailPrepareDisposalDraft then
-                            print('|cffffaa00WBGR:|r Disposal mail preparation unavailable.')
-                            return
-                        end
-                        local ok,why=WGRMailPrepareDisposalDraft(target,binding)
-                        if not ok then print('|cffffaa00WBGR:|r '..tostring(why)) end
-                    end)
-                    if not bagTask then
-                        row.detail:SetText(baseDetail..'\nUse Storage Cleanup to move these items to Bags before disposing of them.')
-                    elseif not (WGRMail and WGRMail.mailboxOpen) then
-                        row.detail:SetText(baseDetail..'\nOpen a mailbox if you want WBGR to prepare a disposal mail draft.')
-                    elseif not configured then
-                        row.detail:SetText(baseDetail..'\nChoose a disposal recipient in Storage Cleanup if you want to mail them, or dispose of the items manually.')
                     else
-                        row.detail:SetText(baseDetail..'\nClick Prepare Mail to create a draft; review the recipient and press Send yourself.')
+                        -- v0.73bj: DISPOSE movement uses the exact live records
+                        -- captured during To Do construction and the same shared
+                        -- transport policy as ordinary routed gear.
+                        local binding=entry.disposeBinding
+                        local recipient=entry.disposeRecipient
+                        local transport=entry.disposeTransport
+                        local records=type(entry.disposeBindingRecords)=='table' and
+                            entry.disposeBindingRecords or {}
+                        local bagTask=entry.disposeSource=='BAG'
+                        local pbkTask=entry.disposeSource=='PBK'
+                        local mailboxOpen=WGRMail and WGRMail.mailboxOpen
+                        local wbkOpen=WGRGearFinderIsWarbandBankOpen and
+                            WGRGearFinderIsWarbandBankOpen()
+                        local personalBankOpen=WGRGearFinderIsPersonalBankOpen and
+                            WGRGearFinderIsPersonalBankOpen()
+                        local configured=recipient and recipient~='' and binding~='UNKNOWN'
+                        local atDestination=configured and
+                            ((WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(recipient)) or
+                            (currentName and string.lower(tostring(currentName))==string.lower(tostring(recipient))))
+                        local recipientDisplay=configured and tostring(
+                            WGRDataFormatCharacterDisplayName and
+                            WGRDataFormatCharacterDisplayName(recipient) or recipient) or nil
+
+                        row.action:SetScript('OnEnter',nil)
+                        row.action:SetScript('OnLeave',nil)
+                        row.action:SetScript('OnClick',nil)
+                        row.action2:SetScript('OnClick',nil)
+
+                        local function MoveMarked(destination)
+                            if not WGRStorageCleanupMoveRecords or #records==0 then return end
+                            local result=WGRStorageCleanupMoveRecords(records,destination)
+                            if result and (tonumber(result.moved) or 0)>0 and WGRRefreshTodoPage then
+                                WGRRefreshTodoPage()
+                            end
+                        end
+
+                        local function ShowSecondAction(text,enabled,handler)
+                            row.action2:Show()
+                            row.action2:SetText(text)
+                            row.action2:ClearAllPoints()
+                            row.action2:SetSize(132,21)
+                            row.action2:SetPoint('TOPRIGHT',row.action,'BOTTOMRIGHT',0,-5)
+                            row.action2:SetEnabled(enabled and true or false)
+                            row.action2:SetScript('OnClick',handler)
+                            row.dismiss:ClearAllPoints()
+                            row.dismiss:SetPoint('TOPRIGHT',row.action2,'BOTTOMRIGHT',0,-5)
+                        end
+
+                        if atDestination then
+                            row.action:Hide()
+                            row.action2:Hide()
+                            local markedLine=entry.count==1 and '1 item is marked DISPOSE.' or tostring(entry.count)..' items are marked DISPOSE.'
+                            local finalAction
+                            if binding=='BOE' then
+                                finalAction=entry.count==1 and
+                                    'Auction, trade, vendor, disenchant, or otherwise dispose of it when ready.' or
+                                    'Auction, trade, vendor, disenchant, or otherwise dispose of them when ready.'
+                            elseif binding=='WARBAND' then
+                                finalAction=entry.count==1 and
+                                    'Vendor, disenchant, or otherwise dispose of it when ready.' or
+                                    'Vendor, disenchant, or otherwise dispose of them when ready.'
+                            else
+                                finalAction=entry.count==1 and
+                                    'Dispose of it when ready.' or
+                                    'Dispose of them when ready.'
+                            end
+                            row.detail:SetText(markedLine..'\n'..finalAction)
+                        elseif not configured then
+                            row.action:Hide()
+                            row.action2:Hide()
+                            row.detail:SetText(baseDetail..'\nChoose a disposal recipient in Storage Cleanup before transferring '..
+                                (entry.count==1 and 'this item.' or 'these items.'))
+                        elseif transport==WGR_TRANSPORT_WBK_ONLY then
+                            -- Off-realm BoE: Warband Bank is the only legal
+                            -- cross-realm transport. Never expose Prepare Mail.
+                            row.action:Show()
+                            row.action:SetText(bagTask and 'Deposit to WBK' or 'Move to WBK')
+                            row.action:SetEnabled(isCurrent and wbkOpen and
+                                (bagTask or personalBankOpen) and #records>0)
+                            row.action:SetScript('OnClick',function()
+                                if not (WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()) then return end
+                                if pbkTask and not (WGRGearFinderIsPersonalBankOpen and WGRGearFinderIsPersonalBankOpen()) then return end
+                                MoveMarked('WARBAND_BANK')
+                            end)
+                            row.action2:Hide()
+                            row.detail:SetText(baseDetail..'\nThis BoE item'..(entry.count==1 and '' or ' group')..
+                                ' is assigned to off-realm '..recipientDisplay..
+                                ' and cannot be mailed cross-realm. Move '..
+                                (entry.count==1 and 'it' or 'them')..' through the Warband Bank.')
+                            if not wbkOpen then
+                                row.detail:SetText(row.detail:GetText()..'\nOpen the Warband Bank first.')
+                            elseif pbkTask and not personalBankOpen then
+                                row.detail:SetText(row.detail:GetText()..'\nOpen Personal Bank first.')
+                            end
+                        elseif bagTask then
+                            -- Warbound (any realm) and same-realm BoE can use
+                            -- either mail or the Warband Bank. Show both choices
+                            -- explicitly so DISPOSE mirrors normal routing.
+                            row.action:Show()
+                            row.action:SetText('Prepare Mail')
+                            row.action:SetEnabled(isCurrent and mailboxOpen and
+                                WGRMailPrepareDisposalDraft~=nil)
+                            row.action:SetScript('OnClick',function()
+                                if not WGRMailPrepareDisposalDraft then return end
+                                local ok,why=WGRMailPrepareDisposalDraft(recipient,binding)
+                                if not ok and why then
+                                    print('|cffffaa00WBGR:|r '..tostring(why))
+                                elseif ok and C_Timer and C_Timer.After then
+                                    -- Replacement mailbox UIs such as TSM do not expose
+                                    -- Blizzard's Send Mail frame. The draft is prepared in
+                                    -- WBGR's fallback sender, so surface that UI immediately
+                                    -- instead of leaving a successful Prepare Mail action
+                                    -- apparently doing nothing. Native Blizzard mailbox
+                                    -- behavior remains unchanged.
+                                    C_Timer.After(0,function()
+                                        if WGRMailOpenRouterManual and
+                                            WGRMailIsUsingBlizzardSendUI and
+                                            not WGRMailIsUsingBlizzardSendUI() then
+                                            WGRMailOpenRouterManual()
+                                        end
+                                    end)
+                                end
+                            end)
+                            ShowSecondAction('Deposit to WBK',
+                                isCurrent and wbkOpen and #records>0,
+                                function()
+                                    if not (WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()) then return end
+                                    MoveMarked('WARBAND_BANK')
+                                end)
+                            row.detail:SetText(baseDetail..'\nMail '..
+                                (entry.count==1 and 'it' or 'them')..' to '..recipientDisplay..
+                                ', or deposit '..(entry.count==1 and 'it' or 'them')..
+                                ' into the Warband Bank.')
+                        elseif pbkTask then
+                            -- PBK copies cannot be mailed directly. For a
+                            -- mail-capable destination offer direct WBK movement
+                            -- or a move to Bags so the user may mail them.
+                            row.action:Show()
+                            row.action:SetText('Move to WBK')
+                            row.action:SetEnabled(isCurrent and personalBankOpen and
+                                wbkOpen and #records>0)
+                            row.action:SetScript('OnClick',function()
+                                if not (WGRGearFinderIsPersonalBankOpen and WGRGearFinderIsPersonalBankOpen()) then return end
+                                if not (WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()) then return end
+                                MoveMarked('WARBAND_BANK')
+                            end)
+                            ShowSecondAction('Move to Bags',
+                                isCurrent and personalBankOpen and #records>0,
+                                function()
+                                    if not (WGRGearFinderIsPersonalBankOpen and WGRGearFinderIsPersonalBankOpen()) then return end
+                                    MoveMarked('BAGS')
+                                end)
+                            row.detail:SetText(baseDetail..'\nMove '..
+                                (entry.count==1 and 'it' or 'them')..
+                                ' to the Warband Bank, or move '..
+                                (entry.count==1 and 'it' or 'them')..
+                                ' to Bags to mail to '..recipientDisplay..'.')
+                            if not personalBankOpen then
+                                row.detail:SetText(row.detail:GetText()..'\nOpen Personal Bank first.')
+                            end
+                        else
+                            row.action:Hide()
+                            row.action2:Hide()
+                        end
                     end
                 elseif entry.kind=='DISPOSAL_MAIL_RETRIEVE' then
                     row.action:Show()
                     row.action2:Hide()
-                    row.action:SetText('Open Inbox')
-                    local isCurrent=currentName and entry.character and
-                        string.lower(tostring(currentName))==string.lower(tostring(entry.character))
-                    row.action:SetEnabled(not not (isCurrent and WGRMail and WGRMail.mailboxOpen))
+                    row.action:SetText('Retrieve Mail')
+                    local isCurrent=(WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(entry.character)) or
+                        (currentName and entry.character and
+                            string.lower(tostring(currentName))==string.lower(tostring(entry.character)))
+                    row.action:SetEnabled(not not (isCurrent and WGRMail and WGRMail.mailboxOpen and
+                        WGRDisposalMailRetrieveTrackedForCurrent~=nil))
                     if not isCurrent then
-                        row.detail:SetText(baseDetail..'\nLog onto '..tostring(entry.character)..' and open the mailbox.')
+                        row.detail:SetText(baseDetail..'\nLog onto '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.character) or entry.character)..' and open the mailbox.')
                     elseif not (WGRMail and WGRMail.mailboxOpen) then
                         row.detail:SetText(baseDetail..'\nOpen a mailbox to retrieve the physical copies.')
                     end
                     row.action:SetScript('OnClick',function()
-                        if MailFrameTab_OnClick and MailFrameTab1 then
-                            MailFrameTab_OnClick(MailFrameTab1)
-                        elseif InboxFrame then InboxFrame:Show() end
+                        if WGRDisposalMailRetrieveTrackedForCurrent then
+                            WGRDisposalMailRetrieveTrackedForCurrent()
+                        end
                     end)
+                    row.dismiss:ClearAllPoints()
+                    row.dismiss:SetPoint('TOPRIGHT',row.action,'BOTTOMRIGHT',0,-5)
+                elseif entry.kind=='DISPOSAL_MAIL_RESOLVE' then
+                    row.action:Show()
                     row.action2:Show()
+                    row.action:SetText('Resolve Records')
                     row.action2:SetText('Review Copies')
                     row.action2:ClearAllPoints()
                     row.action2:SetSize(132,21)
                     row.action2:SetPoint('TOPRIGHT',row.action,'BOTTOMRIGHT',0,-5)
+                    local isCurrent=(WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(entry.character)) or
+                        (currentName and entry.character and
+                            string.lower(tostring(currentName))==string.lower(tostring(entry.character)))
+                    local mailboxOpen=WGRMail and WGRMail.mailboxOpen
+                    row.action:SetEnabled(not not (isCurrent and mailboxOpen and
+                        WGRDisposalMailRequestResolveStale~=nil))
                     row.action2:SetEnabled(isCurrent and cleanupOn and true or false)
+                    if not isCurrent then
+                        row.detail:SetText(baseDetail..'\nLog onto '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.character) or entry.character)..' and open the mailbox before resolving these records.')
+                    elseif not mailboxOpen then
+                        row.detail:SetText(baseDetail..'\nOpen the mailbox so WBGR can confirm the tracked mail is still absent.')
+                    end
+                    row.action:SetScript('OnClick',function()
+                        if not WGRDisposalMailRequestResolveStale then return end
+                        local ok,why=WGRDisposalMailRequestResolveStale(entry.disposalMailBatchIds)
+                        if not ok and why then print('|cffffaa00WBGR:|r '..tostring(why)) end
+                    end)
                     row.action2:SetScript('OnClick',function()
                         if WGRDisposalMailReviewCurrentCopies then
                             WGRDisposalMailReviewCurrentCopies() end
                     end)
                     row.dismiss:ClearAllPoints()
                     row.dismiss:SetPoint('TOPRIGHT',row.action2,'BOTTOMRIGHT',0,-5)
-                    row.detail:SetText(row.detail:GetText()..'\nReview Copies offers explicit, confirmed recovery if automatic tracking fails. Dismiss hides only this reminder; the transfer ledger remains pending.')
+                    row.detail:SetText(row.detail:GetText()..'\nResolve closes only the stale transfer records after confirmation; it does not change any item.')
                 elseif entry.kind
                     == "MAIL_RETRIEVE"
                 then
@@ -7846,16 +8416,12 @@ local function WGRMailCreateTrackerFrame()
                     )
 
                     local isCurrent =
-                        currentName
-                        and string.lower(
-                            tostring(
-                                currentName
-                            )
-                        )
-                        == string.lower(
-                            tostring(
-                                entry.character
-                            )
+                        WGRDataIsCurrentCharacter
+                        and WGRDataIsCurrentCharacter(entry.character)
+                        or (
+                            currentName
+                            and string.lower(tostring(currentName))
+                                == string.lower(tostring(entry.character))
                         )
 
                     local mailboxOpen =
@@ -7872,7 +8438,9 @@ local function WGRMailCreateTrackerFrame()
                             baseDetail
                             .. "\nLog onto "
                             .. tostring(
-                                entry.character
+                                WGRDataFormatCharacterDisplayName
+                                and WGRDataFormatCharacterDisplayName(entry.character)
+                                or entry.character
                             )
                             .. " and open a mailbox."
                         )
@@ -7900,16 +8468,12 @@ local function WGRMailCreateTrackerFrame()
                     row.action:Show()
 
                     local isCurrent =
-                        currentName
-                        and string.lower(
-                            tostring(
-                                currentName
-                            )
-                        )
-                        == string.lower(
-                            tostring(
-                                entry.character
-                            )
+                        WGRDataIsCurrentCharacter
+                        and WGRDataIsCurrentCharacter(entry.character)
+                        or (
+                            currentName
+                            and string.lower(tostring(currentName))
+                                == string.lower(tostring(entry.character))
                         )
 
                     local mailboxOpen =
@@ -7989,7 +8553,9 @@ local function WGRMailCreateTrackerFrame()
                             baseDetail
                             .. "\nLog onto "
                             .. tostring(
-                                entry.character
+                                WGRDataFormatCharacterDisplayName
+                                and WGRDataFormatCharacterDisplayName(entry.character)
+                                or entry.character
                             )
                             .. " first."
                         )
@@ -8019,7 +8585,9 @@ local function WGRMailCreateTrackerFrame()
                             "OnClick",
                             function()
                                 if WGRGearFinderDepositCurrentOutgoingToWarband then
-                                    WGRGearFinderDepositCurrentOutgoingToWarband()
+                                    WGRGearFinderDepositCurrentOutgoingToWarband(
+                                        WGR_TRANSPORT_MAIL_OR_WBK
+                                    )
                                 end
                             end
                         )
@@ -8035,22 +8603,59 @@ local function WGRMailCreateTrackerFrame()
                     end
 
                 elseif entry.action
+                    == "WBK_ONLY_BAGS"
+                then
+                    row.action:Show()
+
+                    local isCurrent =
+                        WGRDataIsCurrentCharacter
+                        and WGRDataIsCurrentCharacter(entry.character)
+                        or false
+                    local warbandOpen =
+                        WGRGearFinderIsWarbandBankOpen
+                        and WGRGearFinderIsWarbandBankOpen()
+
+                    row.action:SetText("Deposit to WBK")
+                    row.action:SetEnabled(isCurrent and warbandOpen)
+
+                    if not isCurrent then
+                        row.detail:SetText(
+                            baseDetail
+                            .. "\nLog onto "
+                            .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.character) or entry.character)
+                            .. " first."
+                        )
+                    elseif not warbandOpen then
+                        row.detail:SetText(
+                            baseDetail
+                            .. "\nOpen the Warband Bank first."
+                        )
+                    end
+
+                    row.action:SetScript(
+                        "OnClick",
+                        function()
+                            if WGRGearFinderDepositCurrentOutgoingToWarband then
+                                WGRGearFinderDepositCurrentOutgoingToWarband(
+                                    WGR_TRANSPORT_WBK_ONLY
+                                )
+                            end
+                        end
+                    )
+
+                elseif entry.action
                     == "SEND_PBK"
                 then
                     row.action:Show()
                     row.action2:Show()
 
                     local isCurrent =
-                        currentName
-                        and string.lower(
-                            tostring(
-                                currentName
-                            )
-                        )
-                        == string.lower(
-                            tostring(
-                                entry.character
-                            )
+                        WGRDataIsCurrentCharacter
+                        and WGRDataIsCurrentCharacter(entry.character)
+                        or (
+                            currentName
+                            and string.lower(tostring(currentName))
+                                == string.lower(tostring(entry.character))
                         )
 
                     local personalBankOpen =
@@ -8115,7 +8720,9 @@ local function WGRMailCreateTrackerFrame()
                             baseDetail
                             .. "\nLog onto "
                             .. tostring(
-                                entry.character
+                                WGRDataFormatCharacterDisplayName
+                                and WGRDataFormatCharacterDisplayName(entry.character)
+                                or entry.character
                             )
                             .. " and open Personal Bank."
                         )
@@ -8151,7 +8758,9 @@ local function WGRMailCreateTrackerFrame()
                             "OnClick",
                             function()
                                 if WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband then
-                                    WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband()
+                                    WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband(
+                                        WGR_TRANSPORT_MAIL_OR_WBK
+                                    )
                                 end
                             end
                         )
@@ -8160,7 +8769,9 @@ local function WGRMailCreateTrackerFrame()
                             "OnClick",
                             function()
                                 if WGRGearFinderMoveCurrentPersonalBankOutgoingToBags then
-                                    WGRGearFinderMoveCurrentPersonalBankOutgoingToBags()
+                                    WGRGearFinderMoveCurrentPersonalBankOutgoingToBags(
+                                        WGR_TRANSPORT_MAIL_OR_WBK
+                                    )
                                 end
                             end
                         )
@@ -8227,6 +8838,59 @@ local function WGRMailCreateTrackerFrame()
                         "OnLeave",
                         function()
                             GameTooltip:Hide()
+                        end
+                    )
+
+                elseif entry.action
+                    == "WBK_ONLY_PBK"
+                then
+                    row.action:Show()
+
+                    local isCurrent =
+                        WGRDataIsCurrentCharacter
+                        and WGRDataIsCurrentCharacter(entry.character)
+                        or false
+                    local personalBankOpen =
+                        WGRGearFinderIsPersonalBankOpen
+                        and WGRGearFinderIsPersonalBankOpen()
+                    local warbandOpen =
+                        WGRGearFinderIsWarbandBankOpen
+                        and WGRGearFinderIsWarbandBankOpen()
+
+                    row.action:SetText("Move to WBK")
+                    row.action:SetEnabled(
+                        isCurrent
+                        and personalBankOpen
+                        and warbandOpen
+                    )
+
+                    if not isCurrent then
+                        row.detail:SetText(
+                            baseDetail
+                            .. "\nLog onto "
+                            .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.character) or entry.character)
+                            .. " first."
+                        )
+                    elseif not personalBankOpen then
+                        row.detail:SetText(
+                            baseDetail
+                            .. "\nOpen Personal Bank first."
+                        )
+                    elseif not warbandOpen then
+                        row.detail:SetText(
+                            baseDetail
+                            .. "\nOpen the Warband Bank first."
+                        )
+                    end
+
+                    row.action:SetScript(
+                        "OnClick",
+                        function()
+                            if WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband then
+                                WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband(
+                                    WGR_TRANSPORT_WBK_ONLY
+                                )
+                            end
                         end
                     )
 
@@ -8395,11 +9059,34 @@ local function WGRMailCreateTrackerFrame()
     mailPage:SetScript(
         "OnShow",
         function()
-            frame.UpdateTodoPage()
+            -- v0.73as: the To Do page already retains its last rendered rows
+            -- while hidden. Do not redraw or route synchronously as the main
+            -- window is being shown. If inventory made the snapshot dirty,
+            -- refresh it on the next frame so the window paints first.
+            if not (C_Timer and C_Timer.After) then
+                if WGRMailRefreshCurrentTodoSnapshot then
+                    WGRMailRefreshCurrentTodoSnapshot(false)
+                else
+                    frame.UpdateTodoPage()
+                end
+                return
+            end
+
+            C_Timer.After(0,function()
+                if not frame:IsShown() or not mailPage:IsVisible() then return end
+                if WGRMailRefreshCurrentTodoSnapshot then
+                    WGRMailRefreshCurrentTodoSnapshot(false)
+                else
+                    frame.UpdateTodoPage()
+                end
+            end)
         end
     )
 
-    frame.UpdateTodoPage()
+    -- v0.73at: defer initial To Do population to the single authoritative
+    -- tracker refresh after WGRMailTracker.frame is assigned below. Building
+    -- it here and again at the end of frame construction duplicated first-open
+    -- work before the window could paint.
 
     local WGRRosterSortLabels = {
         PRIORITY = "Priority",
@@ -8426,10 +9113,9 @@ local function WGRMailCreateTrackerFrame()
         local character = FindCharacterByName(characterName)
 
         if character
-            and DataStore
-            and DataStore.GetCharacterLevel
+            and WGRDataProviderHas("GetCharacterLevel")
         then
-            return DataStore:GetCharacterLevel(character) or 0
+            return WGRDataGetCharacterLevel(character) or 0
         end
 
         return 0
@@ -8444,10 +9130,9 @@ local function WGRMailCreateTrackerFrame()
         local character = FindCharacterByName(characterName)
 
         if character
-            and DataStore
-            and DataStore.GetRealPlayTime
+            and WGRDataProviderHas("GetRealPlayTime")
         then
-            return DataStore:GetRealPlayTime(character) or 0
+            return WGRDataGetRealPlayTime(character) or 0
         end
 
         return 0
@@ -8483,15 +9168,12 @@ local function WGRMailCreateTrackerFrame()
             return 0
         end
 
-        -- Prefer a DataStore-native average if the installed version
-        -- exposes one.
-        if DataStore
-            and DataStore.GetAverageItemLevel
+        -- Prefer the active character-data provider average when available.
+        if WGRDataProviderHas("GetAverageItemLevel")
         then
             local ok, value =
                 pcall(
-                    DataStore.GetAverageItemLevel,
-                    DataStore,
+                    WGRDataGetAverageItemLevel,
                     character
                 )
 
@@ -9950,7 +10632,7 @@ local function WGRMailCreateTrackerFrame()
         frame.customWeaponsPanel.anchorButton=anchorButton
         frame.customWeaponsPanel:ClearAllPoints()
         frame.customWeaponsPanel:SetPoint("TOPRIGHT",anchorButton,"TOPLEFT",-8,8)
-        frame.customWeaponsPanel.title:SetText(characterName.." - Custom Weapons")
+        frame.customWeaponsPanel.title:SetText(tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName).." - Custom Weapons")
         for _,r in ipairs(frame.customWeaponsPanel.rows) do r.frame:Hide() end
         for i,specID in ipairs(specIDs) do
             local r=frame.customWeaponsPanel.rows[i]
@@ -9978,10 +10660,22 @@ local function WGRMailCreateTrackerFrame()
                     specID
                 )
 
-            local storedBaseline =
-                WarboundGearRouterDB.specWeaponBaselines
-                and WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")]
-                and WarboundGearRouterDB.specWeaponBaselines[string.lower(characterName or "")][tostring(specID)]
+            local storedByCharacter = nil
+            if WarboundGearRouterDB.specWeaponBaselines then
+                if WGRDataGetCharacterMapValue then
+                    storedByCharacter = WGRDataGetCharacterMapValue(
+                        WarboundGearRouterDB.specWeaponBaselines,
+                        characterName,
+                        true
+                    )
+                else
+                    storedByCharacter = WarboundGearRouterDB.specWeaponBaselines[
+                        string.lower(characterName or "")
+                    ]
+                end
+            end
+            local storedBaseline = storedByCharacter
+                and storedByCharacter[tostring(specID)]
                 or nil
 
             local displayConfig =
@@ -10038,11 +10732,10 @@ local function WGRMailCreateTrackerFrame()
             end)
             r.baselineValue:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
-            local playerName = UnitName("player")
             local currentSpec = GetCurrentSpecInfo()
             local canReset =
-                playerName
-                and string.lower(playerName) == string.lower(characterName or "")
+                WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(characterName)
                 and currentSpec
                 and tonumber(currentSpec.id) == tonumber(specID)
 
@@ -11009,17 +11702,24 @@ local function WGRMailCreateTrackerFrame()
                 )
 
                 row.nameText:SetText(
-                    record.name
+                    WGRDataFormatCharacterDisplayName
+                    and WGRDataFormatCharacterDisplayName(
+                        record.name
+                    )
+                    or record.name
                 )
 
                 local restoreName =
                     record.name
+                local restoreStateKey =
+                    record._stateKey
 
                 row.restore:SetScript(
                     "OnClick",
                     function()
                         if WGRRestoreRemovedCharacter(
-                            restoreName
+                            restoreName,
+                            restoreStateKey
                         )
                         then
                             frame.UpdateRemovedCharacters()
@@ -11028,7 +11728,7 @@ local function WGRMailCreateTrackerFrame()
 
                             print(
                                 "|cff00ff00WBGR:|r "
-                                .. restoreName
+                                .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(restoreName) or restoreName)
                                 .. " restored to the WBGR roster."
                             )
                         end
@@ -11457,7 +12157,7 @@ local function WGRMailCreateTrackerFrame()
                     )
 
                     nameText:SetWidth(
-                        112
+                        100
                     )
 
                     nameText:SetJustifyH(
@@ -11863,7 +12563,8 @@ local function WGRMailCreateTrackerFrame()
                     tostring(actualPriority)
                 )
 
-                row.nameText:SetText(
+                WGRRosterSetFittedCharacterDisplayName(
+                    row.nameText,
                     characterName
                 )
 
@@ -12203,13 +12904,28 @@ local function WGRMailCreateTrackerFrame()
                     and remembered.specName
                     or nil
 
-                row.specText:SetText(
-                    fullSpecName
-                    and (
+                local knownLevel =
+                    character
+                    and WGRDataProviderHas("GetCharacterLevel")
+                    and tonumber(WGRDataGetCharacterLevel(character))
+                    or nil
+
+                local specDisplay = "?"
+
+                -- A known sub-level-10 character has no specialization by
+                -- design. Blank communicates "not applicable yet"; '?' is
+                -- reserved for characters old enough to have a spec whose
+                -- spec is unknown, or for characters whose level is unknown.
+                if knownLevel and knownLevel < 10 then
+                    specDisplay = ""
+                elseif fullSpecName and fullSpecName ~= "" then
+                    specDisplay =
                         WGRSpecAbbreviations[fullSpecName]
                         or fullSpecName
-                    )
-                    or "?"
+                end
+
+                row.specText:SetText(
+                    specDisplay
                 )
 
                 row.levelText:SetText(
@@ -14134,12 +14850,50 @@ local function WGRMailCreateTrackerFrame()
     furyOverrideHelp:SetTextColor(.85,.72,.25)
 
     local function WGRUpdateGlobalWeaponOverrideHelp()
-        local dh=WGRGetGlobalWeaponOverrideNames("DH")
-        local fury=WGRGetGlobalWeaponOverrideNames("FURY")
+        local function formatNames(names)
+            local out={}
+            for _,name in ipairs(names or {}) do
+                out[#out+1]=WGRDataFormatCharacterDisplayName
+                    and WGRDataFormatCharacterDisplayName(name)
+                    or name
+            end
+            return out
+        end
+
+        local dh=formatNames(WGRGetGlobalWeaponOverrideNames("DH"))
+        local fury=formatNames(WGRGetGlobalWeaponOverrideNames("FURY"))
 
         rogueOverrideHelp:SetText("")
         dhOverrideHelp:SetText(#dh>0 and ("Custom overrides: "..table.concat(dh, ", ")) or "")
         furyOverrideHelp:SetText(#fury>0 and ("Custom overrides: "..table.concat(fury, ", ")) or "")
+
+        if routingPanel.overrideNotes then
+            local maxOverrideHeight=math.max(
+                rogueOverrideHelp:GetStringHeight() or 0,
+                dhOverrideHelp:GetStringHeight() or 0,
+                furyOverrideHelp:GetStringHeight() or 0
+            )
+            routingPanel.overrideNotes:ClearAllPoints()
+            routingPanel.overrideNotes:SetPoint(
+                "TOPLEFT",
+                overrideSection,
+                "BOTTOMLEFT",
+                0,
+                -(16 + maxOverrideHeight)
+            )
+
+            local contentTop=routingPanel.routingContent:GetTop()
+            local notesBottom=routingPanel.overrideNotes:GetBottom()
+            local viewportHeight=routingPanel.routingScroll:GetHeight() or 0
+            if contentTop and notesBottom then
+                routingPanel.routingContent:SetHeight(
+                    math.max(
+                        viewportHeight,
+                        contentTop-notesBottom+16
+                    )
+                )
+            end
+        end
     end
     frame.UpdateGlobalWeaponOverrideHelp=WGRUpdateGlobalWeaponOverrideHelp
     WGRUpdateGlobalWeaponOverrideHelp()
@@ -14155,7 +14909,7 @@ local function WGRMailCreateTrackerFrame()
         overrideSection,
         "BOTTOMLEFT",
         0,
-        -66
+        -16
     )
     routingPanel.overrideNotes:SetJustifyH(
         "LEFT"
@@ -14193,6 +14947,9 @@ local function WGRMailCreateTrackerFrame()
                     - 18
                 )
             )
+            if frame.UpdateGlobalWeaponOverrideHelp then
+                frame.UpdateGlobalWeaponOverrideHelp()
+            end
         end
     )
     routingPanel:HookScript(
@@ -14208,6 +14965,9 @@ local function WGRMailCreateTrackerFrame()
                     - 18
                 )
             )
+            if frame.UpdateGlobalWeaponOverrideHelp then
+                frame.UpdateGlobalWeaponOverrideHelp()
+            end
         end
     )
 
@@ -14216,6 +14976,8 @@ local function WGRMailCreateTrackerFrame()
         .. "|cff66ccffDemon Hunters:|r When |cffffd100Demon Hunters only get Warglaives|r is enabled, WBGR restricts Demon Hunters to Warglaives and will not route other compatible one-handed weapons to them. This helps preserve axes, swords, and other weapons for characters that cannot use Warglaives.\n\n"
         .. "|cff66ccffFury Warriors:|r When |cffffd100Fury Warriors only get Dual 2H|r is enabled, WBGR restricts Fury to Dual 2H weapon setups and will not route Dual 1H setups to that character."
     )
+
+    WGRUpdateGlobalWeaponOverrideHelp()
 
     -- Upgrade Threshold ------------------------------------------
     local thresholdSection=routingPanel.routingContent:CreateFontString(nil,"OVERLAY","GameFontNormalSmall")
@@ -15530,6 +16292,19 @@ local function WGRMailCreateTrackerFrame()
                         if WGRMailUpdateMailboxRouterButton then
                             WGRMailUpdateMailboxRouterButton()
                         end
+
+                        -- Apply Open Automatically immediately when the user
+                        -- changes the preference while a mailbox is already
+                        -- open. Replacement mailbox UIs such as TSM do not
+                        -- necessarily retrigger Blizzard's normal MAIL_SHOW
+                        -- path after the setting changes.
+                        if entry[1] == "AUTO"
+                            and WGRMail
+                            and WGRMail.mailboxOpen
+                            and WGRMailOpenRouterManual
+                        then
+                            WGRMailOpenRouterManual()
+                        end
                     end
                 UIDropDownMenu_AddButton(info)
             end
@@ -15806,11 +16581,24 @@ local function WGRMailCreateTrackerFrame()
                         if WGRRefreshTodoPage then
                             WGRRefreshTodoPage()
                         end
-                    elseif WGRMailRefreshCurrentTodoSnapshot then
-                        WGRMailRefreshCurrentTodoSnapshot(
-                            true
-                        )
                     end
+
+                    -- v0.73br: Return-to-last-page selects the preferred page
+                    -- while the main frame is still hidden and deliberately
+                    -- skips synchronous content refresh. To Do and Gear Finder
+                    -- have page-level OnShow owners; Roster does not. Refresh
+                    -- Roster once after the parent becomes visible so opening
+                    -- WBGR directly on the remembered Roster page cannot show
+                    -- headers with an empty row body until a tab switch.
+                    if WGRMainActiveTab == "ROSTER"
+                        and frame.UpdateRoster
+                    then
+                        frame.UpdateRoster()
+                    end
+
+                    -- v0.73at: normal To Do refresh ownership belongs solely
+                    -- to mailPage OnShow. The old main-frame OnShow path issued
+                    -- a second refresh request every time WBGR opened on To Do.
                 end
             )
         end
@@ -15868,7 +16656,8 @@ local function WGRShowPreferredOpeningPage(
 
     WGRShowMainTab(
         mainTab,
-        true
+        true,
+        not frame:IsShown()
     )
 
     if mainTab == "GEAR_FINDER"
@@ -15890,7 +16679,8 @@ local function WGRShowPreferredOpeningPage(
 
         frame.ShowGearFinderView(
             view,
-            true
+            true,
+            not frame:IsShown()
         )
     elseif mainTab == "SETTINGS"
         and frame

@@ -13,6 +13,7 @@ local WGRGearFinderWarbandBankOpen = false
 local WGRGearFinderPollElapsed = 0
 local WGRGearFinderHoveredButton = nil
 local WGRGearFinderConfirmThreshold = 10
+local WGRGearFinderRecentGetAnchor = nil
 
 local function WGRGearFinderEnsureDepositSettings()
     WarboundGearRouterDB =
@@ -74,7 +75,21 @@ local WGRGearFinderColors = {
 }
 
 local function WGRGearFinderCurrentName()
+    if WGRDataGetCurrentCharacterCanonicalIdentity then
+        return WGRDataGetCurrentCharacterCanonicalIdentity()
+    end
     return UnitName("player")
+end
+
+-- Removed characters are terminal local-storage destinations. Their own
+-- Equipped/Bags/PBK are outside WBGR, while the shared Warband Bank remains
+-- account-owned and fully visible to Recommendations/Storage Cleanup. Keep
+-- every Gear Finder local-source decision on one helper so the scanner and
+-- background change detector cannot disagree and restart each other forever.
+local function WGRGearFinderCurrentCharacterRemoved()
+    local currentName=WGRGearFinderCurrentName()
+    return currentName and WGRIsCharacterRemoved
+        and WGRIsCharacterRemoved(currentName)==true or false
 end
 
 local function WGRGearFinderHasTrackedMail()
@@ -99,9 +114,10 @@ local function WGRGearFinderHasTrackedMail()
         )
     do
         if entry.name
-            and string.lower(
-                entry.name
-            ) == currentKey
+            and (
+                (WGRDataCharactersEqual and WGRDataCharactersEqual(entry.name, currentName))
+                or (not WGRDataCharactersEqual and string.lower(tostring(entry.name)) == currentKey)
+            )
         then
             return true
         end
@@ -110,15 +126,19 @@ local function WGRGearFinderHasTrackedMail()
     return false
 end
 
-local function WGRGearFinderSameCharacter(
+function WGRGearFinderSameCharacter(
     a,
     b
 )
+    if WGRDataCharactersEqual then
+        return WGRDataCharactersEqual(a, b)
+    end
+
     return
         a
         and b
-        and string.lower(a)
-            == string.lower(b)
+        and string.lower(tostring(a))
+            == string.lower(tostring(b))
 end
 
 local function WGRGearFinderGetItemLevel(
@@ -145,6 +165,50 @@ local function WGRGearFinderGetItemLevel(
     end
 
     return tonumber(level)
+end
+
+local function WGRGearFinderGetPhysicalGUID(
+    bagID,
+    slotID,
+    itemLink
+)
+    if type(bagID) ~= "number"
+        or type(slotID) ~= "number"
+        or not itemLink
+        or not ItemLocation
+        or not ItemLocation.CreateFromBagAndSlot
+        or not C_Item
+        or not C_Item.GetItemGUID
+    then
+        return nil
+    end
+
+    local okLocation, location =
+        pcall(
+            ItemLocation.CreateFromBagAndSlot,
+            ItemLocation,
+            bagID,
+            slotID
+        )
+
+    if not okLocation or not location then
+        return nil
+    end
+
+    local okGUID, guid =
+        pcall(
+            C_Item.GetItemGUID,
+            location
+        )
+
+    if not okGUID
+        or not guid
+        or guid == ""
+    then
+        return nil
+    end
+
+    return tostring(guid)
 end
 
 local function WGRGearFinderIsSupportedGear(
@@ -283,6 +347,100 @@ local function WGRGearFinderIsWeaponGroup(group)
         or group == "WEAPON"
 end
 
+local function WGRGearFinderMarkExceptionalBonusBadges(
+    records
+)
+    if type(records) ~= "table" then
+        return
+    end
+
+    -- Reset every render/group so records reused elsewhere cannot carry a
+    -- stale badge decision from a previous comparison context.
+    for _, record in ipairs(records) do
+        record.gearFinderExceptionalBonus = false
+    end
+
+    if #records < 2
+        or type(WGRStorageCleanupGetRetentionBonusProfile) ~= "function"
+    then
+        return
+    end
+
+    -- v0.73j: the badge is contextual. It means this physical copy has
+    -- something extra versus its similar, equal-ilvl peers in the same Gear
+    -- Finder group. Shared/natural properties (for example a socket present on
+    -- every neck in a row) are treated as the baseline and do not earn a star.
+    local tiers = {}
+
+    for _, record in ipairs(records) do
+        local itemLevel = tonumber(record.itemLevel) or 0
+        local tier = tiers[itemLevel]
+
+        if not tier then
+            tier = {}
+            tiers[itemLevel] = tier
+        end
+
+        tier[#tier + 1] = record
+    end
+
+    for _, tier in pairs(tiers) do
+        if #tier >= 2 then
+            local known = {}
+            local minSockets = nil
+            local allShared = {
+                leech = true,
+                speed = true,
+                avoidance = true,
+                indestructible = true,
+            }
+
+            for _, record in ipairs(tier) do
+                local profile =
+                    WGRStorageCleanupGetRetentionBonusProfile(record)
+
+                if profile and profile.known then
+                    known[#known + 1] = {
+                        record = record,
+                        profile = profile,
+                    }
+
+                    local sockets = tonumber(profile.sockets) or 0
+                    if minSockets == nil or sockets < minSockets then
+                        minSockets = sockets
+                    end
+
+                    allShared.leech = allShared.leech and profile.leech == true
+                    allShared.speed = allShared.speed and profile.speed == true
+                    allShared.avoidance = allShared.avoidance and profile.avoidance == true
+                    allShared.indestructible =
+                        allShared.indestructible
+                        and profile.indestructible == true
+                end
+            end
+
+            -- We need at least two comparable known profiles before "extra"
+            -- has a useful meaning. Unknown/cold item data simply remains
+            -- unbadged until a later refresh can compare it safely.
+            if #known >= 2 then
+                minSockets = minSockets or 0
+
+                for _, entry in ipairs(known) do
+                    local profile = entry.profile
+                    local exceptional =
+                        (tonumber(profile.sockets) or 0) > minSockets
+                        or (profile.leech == true and not allShared.leech)
+                        or (profile.speed == true and not allShared.speed)
+                        or (profile.avoidance == true and not allShared.avoidance)
+                        or (profile.indestructible == true and not allShared.indestructible)
+
+                    entry.record.gearFinderExceptionalBonus = exceptional == true
+                end
+            end
+        end
+    end
+end
+
 local function WGRGearFinderBuildGroups(
     records
 )
@@ -333,7 +491,135 @@ local function WGRGearFinderBuildGroups(
         end
     )
 
+    for _, group in ipairs(groups) do
+        WGRGearFinderMarkExceptionalBonusBadges(
+            group.records
+        )
+    end
+
     return groups
+end
+
+local function WGRGearFinderApplyRecentGetAnchorToRecords(
+    records,
+    specID,
+    listKey,
+    groupKey
+)
+    local anchor = WGRGearFinderRecentGetAnchor
+
+    if not anchor
+        or tostring(anchor.character or "")
+            ~= tostring(WGRGearFinderCurrentName() or "")
+        or tonumber(anchor.specID) ~= tonumber(specID)
+        or tostring(anchor.listKey or "") ~= tostring(listKey or "")
+        or tostring(anchor.groupKey or "") ~= tostring(groupKey or "")
+    then
+        return false
+    end
+
+    local foundIndex = nil
+
+    for index, record in ipairs(records or {}) do
+        if record.source == "BAGS"
+            and tonumber(record.bagID) == tonumber(anchor.bagID)
+            and tonumber(record.slotID) == tonumber(anchor.slotID)
+            and (not anchor.itemLink or record.itemLink == anchor.itemLink)
+        then
+            foundIndex = index
+            break
+        end
+    end
+
+    if not foundIndex then
+        return false
+    end
+
+    local record = table.remove(records, foundIndex)
+    local desiredIndex = math.max(
+        1,
+        math.min(
+            tonumber(anchor.displayIndex) or foundIndex,
+            #records + 1
+        )
+    )
+    table.insert(records, desiredIndex, record)
+
+    return true
+end
+
+local function WGRGearFinderApplyRecentGetAnchor(
+    groups,
+    specID,
+    listKey
+)
+    for _, group in ipairs(groups or {}) do
+        if WGRGearFinderApplyRecentGetAnchorToRecords(
+            group.records,
+            specID,
+            listKey,
+            group.key
+        ) then
+            return
+        end
+    end
+end
+
+local WGRGearFinderSortItems
+
+local function WGRGearFinderPrepareWeaponDisplayRecords(
+    records,
+    specID,
+    groupKey
+)
+    local result = {}
+
+    -- Weapon setup rows can reuse the same underlying physical record in more
+    -- than one visual role (for example a one-hand weapon can be eligible for
+    -- both Main Hand and Off Hand).  Give each rendered choice its own shallow
+    -- display copy so row/index metadata for one visual button cannot overwrite
+    -- another.  Routing/recommendation data remains untouched.
+    for _, sourceRecord in ipairs(records or {}) do
+        local displayRecord = {}
+
+        for key, value in pairs(sourceRecord) do
+            displayRecord[key] = value
+        end
+
+        result[#result + 1] = displayRecord
+    end
+
+    -- v0.73s: Weapon recommendation rows use a separate render path from
+    -- armor. Apply the same canonical Gear Finder sorter here so equal-ilvl
+    -- weapon choices also show preferred bonus copies first. Do this before
+    -- the recent-Get display anchor so the user's retrieved-item position can
+    -- still override normal sorting after a Get.
+    if WGRGearFinderSortItems and #result > 1 then
+        table.sort(
+            result,
+            WGRGearFinderSortItems
+        )
+    end
+
+    WGRGearFinderApplyRecentGetAnchorToRecords(
+        result,
+        specID,
+        "weapon",
+        groupKey
+    )
+
+    WGRGearFinderMarkExceptionalBonusBadges(
+        result
+    )
+
+    for displayIndex, record in ipairs(result) do
+        record.gearFinderDisplaySpecID = specID
+        record.gearFinderDisplayListKey = "weapon"
+        record.gearFinderDisplayGroupKey = groupKey
+        record.gearFinderDisplayIndex = displayIndex
+    end
+
+    return result
 end
 
 local function WGRGearFinderGetSelectedSpecs(
@@ -728,7 +1014,7 @@ local function WGRGearFinderBindingAllowedCached(
     -- binding cache. This matches WBGR's existing dirty-slot identity model.
     if not itemLink then
         bag[slotID] = nil
-        return false, false
+        return false, false, nil
     end
 
     local boundNow = isBound == true
@@ -752,7 +1038,7 @@ local function WGRGearFinderBindingAllowedCached(
             and cached.itemLink == itemLink
             and cached.isBound == true
         then
-            return false, true
+            return false, true, nil
         end
 
         bag[slotID] = {
@@ -764,7 +1050,7 @@ local function WGRGearFinderBindingAllowedCached(
                 boe = false,
             },
         }
-        return false, false
+        return false, false, nil
     end
 
     if cached
@@ -779,12 +1065,18 @@ local function WGRGearFinderBindingAllowedCached(
             return false, true
         end
 
+        local binding =
+            state.warbound
+            and "WARBAND"
+            or (state.boe and "BOE" or nil)
+
         return
             WGRBindingAllowed(
                 state.warbound,
                 state.boe
             ),
-            true
+            true,
+            binding
     end
 
     local state =
@@ -795,7 +1087,7 @@ local function WGRGearFinderBindingAllowedCached(
 
     -- Missing tooltip data remains retryable; never cache an unresolved read.
     if not state then
-        return false, false
+        return false, false, nil
     end
 
     bag[slotID] = {
@@ -805,15 +1097,21 @@ local function WGRGearFinderBindingAllowedCached(
     }
 
     if state.soulbound then
-        return false, false
+        return false, false, nil
     end
+
+    local binding =
+        state.warbound
+        and "WARBAND"
+        or (state.boe and "BOE" or nil)
 
     return
         WGRBindingAllowed(
             state.warbound,
             state.boe
         ),
-        false
+        false,
+        binding
 end
 
 local function WGRGearFinderScanBags()
@@ -822,11 +1120,7 @@ local function WGRGearFinderScanBags()
     local bindingCacheHits = 0
     local bindingCacheMisses = 0
 
-    local currentName = WGRGearFinderCurrentName()
-    if currentName
-        and WGRIsCharacterRemoved
-        and WGRIsCharacterRemoved(currentName)
-    then
+    if WGRGearFinderCurrentCharacterRemoved() then
         return items, bindingCacheHits, bindingCacheMisses, ""
     end
 
@@ -904,7 +1198,7 @@ local function WGRGearFinderScanBags()
                     itemLink
                 )
             then
-                local allowed, cacheHit =
+                local allowed, cacheHit, binding =
                     WGRGearFinderBindingAllowedCached(
                         "BAGS",
                         bagID,
@@ -925,6 +1219,13 @@ local function WGRGearFinderScanBags()
                         bagID = bagID,
                         slotID = slotID,
                         source = "BAGS",
+                        binding = binding,
+                        physicalGUID =
+                            WGRGearFinderGetPhysicalGUID(
+                                bagID,
+                                slotID,
+                                itemLink
+                            ),
                     }
                 end
             end
@@ -1076,11 +1377,7 @@ local function WGRGearFinderScanPersonalBank()
     local bindingCacheHits = 0
     local bindingCacheMisses = 0
 
-    local currentName = WGRGearFinderCurrentName()
-    if currentName
-        and WGRIsCharacterRemoved
-        and WGRIsCharacterRemoved(currentName)
-    then
+    if WGRGearFinderCurrentCharacterRemoved() then
         return items, bindingCacheHits, bindingCacheMisses, ""
     end
 
@@ -1163,7 +1460,7 @@ local function WGRGearFinderScanPersonalBank()
                     itemLink
                 )
             then
-                local allowed, cacheHit =
+                local allowed, cacheHit, binding =
                     WGRGearFinderBindingAllowedCached(
                         "PERSONAL_BANK",
                         bagID,
@@ -1184,6 +1481,13 @@ local function WGRGearFinderScanPersonalBank()
                         bagID = bagID,
                         slotID = slotID,
                         source = "PERSONAL_BANK",
+                        binding = binding,
+                        physicalGUID =
+                            WGRGearFinderGetPhysicalGUID(
+                                bagID,
+                                slotID,
+                                itemLink
+                            ),
                     }
                 end
             end
@@ -1326,7 +1630,7 @@ local function WGRGearFinderScanWarbandBank()
                     itemLink
                 )
             then
-                local allowed, cacheHit =
+                local allowed, cacheHit, binding =
                     WGRGearFinderWarbandBindingAllowed(
                         bagID,
                         slotID,
@@ -1346,6 +1650,13 @@ local function WGRGearFinderScanWarbandBank()
                         bagID = bagID,
                         slotID = slotID,
                         source = "WARBAND_BANK",
+                        binding = binding,
+                        physicalGUID =
+                            WGRGearFinderGetPhysicalGUID(
+                                bagID,
+                                slotID,
+                                itemLink
+                            ),
                     }
                 end
             end
@@ -1364,6 +1675,10 @@ end
 
 
 local function WGRGearFinderBuildBagSignature()
+    -- Match WGRGearFinderScanBags(): Removed local Bags are intentionally
+    -- outside WBGR. Returning the same stable empty signature prevents the
+    -- 0-item scan from being invalidated by real Bag changes on a bank alt.
+    if WGRGearFinderCurrentCharacterRemoved() then return "" end
     local parts = {}
 
     for bagID = 0, 4 do
@@ -1414,6 +1729,9 @@ end
 
 
 local function WGRGearFinderBuildPersonalBankSignature()
+    -- Match WGRGearFinderScanPersonalBank(): Removed local PBK is a terminal
+    -- destination and must not trigger Recommendations rescans.
+    if WGRGearFinderCurrentCharacterRemoved() then return "" end
     local tabIDs =
         WGRGearFinderGetPersonalBankTabIDs()
 
@@ -1530,7 +1848,7 @@ local function WGRGearFinderBuildWarbandBankSignature()
     )
 end
 
-local function WGRGearFinderSortItems(
+WGRGearFinderSortItems = function(
     a,
     b
 )
@@ -1546,8 +1864,67 @@ local function WGRGearFinderSortItems(
         return aLevel > bLevel
     end
 
-    return tostring(a.itemLink)
-        < tostring(b.itemLink)
+    -- v0.73i: Among equal-ilvl choices, put preferred bonus copies first.
+    -- This consumes the same canonical priority source used by Storage Cleanup
+    -- retention, so a future user-configurable order automatically changes both
+    -- systems together. It is display ordering only; routing decisions are not
+    -- changed here.
+    if WGRRetentionBonusBetter then
+        local bonusBetter =
+            WGRRetentionBonusBetter(a,b)
+
+        if bonusBetter ~= nil then
+            return bonusBetter
+        end
+    end
+
+    local aLink =
+        tostring(a.itemLink or "")
+
+    local bLink =
+        tostring(b.itemLink or "")
+
+    if aLink ~= bLink then
+        return aLink < bLink
+    end
+
+    -- Equal-ilvl copies with the same item link used to be an unstable Lua
+    -- sort tie. A bank -> Bags Get changes source/slot, so an identical copy
+    -- could jump to another visual position even though it was the same
+    -- physical item. GUIDs survive that move and provide a stable tie-breaker.
+    local aGUID =
+        tostring(a.physicalGUID or "")
+
+    local bGUID =
+        tostring(b.physicalGUID or "")
+
+    if aGUID ~= bGUID then
+        if aGUID == "" then
+            return false
+        elseif bGUID == "" then
+            return true
+        end
+
+        return aGUID < bGUID
+    end
+
+    -- GUIDs can be temporarily unavailable while item data settles. Keep a
+    -- deterministic fallback for that scan without changing routing priority.
+    local aKey =
+        tostring(a.source or "")
+        .. ":"
+        .. tostring(a.bagID or "")
+        .. ":"
+        .. tostring(a.slotID or "")
+
+    local bKey =
+        tostring(b.source or "")
+        .. ":"
+        .. tostring(b.bagID or "")
+        .. ":"
+        .. tostring(b.slotID or "")
+
+    return aKey < bKey
 end
 
 local function WGRGearFinderOpportunityCount(
@@ -2657,6 +3034,8 @@ local function WGRGearFinderClassify(
                                         record.slotID,
                                     source =
                                         record.source,
+                                    physicalGUID =
+                                        record.physicalGUID,
                                     equipLoc =
                                         record.equipLoc,
                                     group =
@@ -4940,6 +5319,10 @@ local function WGRGearFinderHandleRecommendationAction(record)
     -- If the item is already in Bags, this is the second click:
     -- attempt to equip it into Gear Finder's intended slot.
     if record.source == "BAGS" then
+        -- Equipping changes the comparison baseline, so any prior Get-position
+        -- display preference is no longer meaningful.
+        WGRGearFinderRecentGetAnchor = nil
+
         WGRGearFinderEquipBagSlot(
             record.bagID,
             record.slotID,
@@ -5053,6 +5436,29 @@ local function WGRGearFinderHandleRecommendationAction(record)
             .. " to Bags."
         )
         return
+    end
+
+    -- Preserve the clicked copy's displayed position across ordinary Gear
+    -- Finder rescans.  Identity uses the exact destination bag+slot WBGR just
+    -- chose, while the display context recorded during rendering identifies
+    -- the specific recommendation row.  Rescans remain fully enabled.
+    if record.gearFinderDisplaySpecID
+        and record.gearFinderDisplayListKey
+        and record.gearFinderDisplayGroupKey
+        and record.gearFinderDisplayIndex
+    then
+        WGRGearFinderRecentGetAnchor = {
+            character = WGRGearFinderCurrentName(),
+            specID = record.gearFinderDisplaySpecID,
+            listKey = record.gearFinderDisplayListKey,
+            groupKey = record.gearFinderDisplayGroupKey,
+            displayIndex = record.gearFinderDisplayIndex,
+            bagID = destination.bagID,
+            slotID = destination.slotID,
+            itemLink = record.itemLink,
+        }
+    else
+        WGRGearFinderRecentGetAnchor = nil
     end
 
     WGRScheduleGearFinderRefresh(
@@ -5264,6 +5670,35 @@ local function WGRGearFinderCreateItemButton(
             record.itemLink
         )
     )
+
+    -- v0.73j: the real texture badge is contextual rather than absolute. It
+    -- means this copy has something extra versus the similar equal-ilvl choices
+    -- currently displayed beside it. Shared/natural sockets or tertiaries do
+    -- not create visual noise. Blizzard's normal tooltip shows the exact bonus.
+    if record.gearFinderExceptionalBonus == true then
+        local bonusBadge =
+            button:CreateTexture(
+                nil,
+                "OVERLAY"
+            )
+
+        bonusBadge:SetSize(
+            14,
+            14
+        )
+
+        bonusBadge:SetPoint(
+            "TOPRIGHT",
+            icon,
+            "TOPRIGHT",
+            4,
+            4
+        )
+
+        bonusBadge:SetTexture(
+            "Interface\\AddOns\\WarboundGearRouter\\WBGRBonusStar"
+        )
+    end
 
     local label =
         button:CreateFontString(
@@ -5954,11 +6389,15 @@ local function WGRGearFinderRender(
         )
         advisory:SetTextColor(
             1.00,
-            0.78,
-            0.18
+            1.00,
+            1.00
         )
         advisory:SetText(
-            "|TInterface\\DialogFrame\\UI-Dialog-Icon-AlertNew:14:14:0:0|t Check To Do and Gather Gear before equipping."
+            "|TInterface\\DialogFrame\\UI-Dialog-Icon-AlertNew:14:14:0:0|t "
+            .. "|cFFFFC72ECheck To Do and Gather Gear before equipping.|r"
+            .. "  |cFF8F8F8F|| |r  "
+            .. "|TInterface\\AddOns\\WarboundGearRouter\\WBGRBonusStar:14:14:0:0|t "
+            .. "|cFFD8D8D8Extra bonus vs similar items|r"
         )
         WGRGearFinderTrackChild(content, advisory)
         y = y - 24
@@ -6159,6 +6598,12 @@ local function WGRGearFinderRender(
                         list
                     )
 
+                WGRGearFinderApplyRecentGetAnchor(
+                    groups,
+                    spec.id,
+                    key
+                )
+
                 local x =
                     specLeft
                     + (
@@ -6228,6 +6673,13 @@ local function WGRGearFinderRender(
                     local multipleChoices = #group.records > 1
                     local actionHeight = multipleChoices and 14 or 20
                     local selectHeight = multipleChoices and 20 or 0
+
+                    for itemIndex, record in ipairs(group.records) do
+                        record.gearFinderDisplaySpecID = spec.id
+                        record.gearFinderDisplayListKey = key
+                        record.gearFinderDisplayGroupKey = group.key
+                        record.gearFinderDisplayIndex = itemIndex
+                    end
 
                     if multipleChoices then
                         local action = content:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -6479,6 +6931,9 @@ local function WGRGearFinderRender(
 
                 if display and display.hasCompleteUpgrade then
                     for _, cfg in ipairs(display.configs or {}) do
+                        -- Bulk movement controls operate on the underlying
+                        -- recommendation records. Weapon display copies are
+                        -- created later only for rendering/position metadata.
                         for _, record in ipairs(cfg.mainOptions or {}) do
                             if not record.ownedBaseline then
                                 weaponSectionRecords[#weaponSectionRecords + 1] = record
@@ -6574,7 +7029,20 @@ local function WGRGearFinderRender(
                 if display and display.hasCompleteUpgrade then
                     local renderedConfigs = 0
                     for _, cfg in ipairs(display.configs or {}) do
-                        local hasContent = #cfg.mainOptions > 0 or #cfg.offOptions > 0
+                        local configKey = tostring(cfg.config or "UNKNOWN")
+                        local mainGroupKey = "WEAPON:" .. configKey .. ":MAIN"
+                        local offGroupKey = "WEAPON:" .. configKey .. ":OFF"
+                        local mainOptions = WGRGearFinderPrepareWeaponDisplayRecords(
+                            cfg.mainOptions,
+                            spec.id,
+                            mainGroupKey
+                        )
+                        local offOptions = WGRGearFinderPrepareWeaponDisplayRecords(
+                            cfg.offOptions,
+                            spec.id,
+                            offGroupKey
+                        )
+                        local hasContent = #mainOptions > 0 or #offOptions > 0
                         if hasContent then
                             renderedConfigs = renderedConfigs + 1
                             if renderedConfigs > 1 then
@@ -6605,13 +7073,13 @@ local function WGRGearFinderRender(
                             local paired = cfg.config ~= "RANGED" and cfg.config ~= "TWO_HAND"
 
                             if not paired then
-                                local count = #cfg.mainOptions
+                                local count = #mainOptions
                                 local multipleChoices = count > 1
                                 local actionHeight = AddWeaponSingleAction(
                                     left + 2,
                                     lineY,
                                     columnWidth - 8,
-                                    cfg.mainOptions,
+                                    mainOptions,
                                     16
                                 )
                                 local selectHeight = multipleChoices and 20 or 0
@@ -6621,7 +7089,7 @@ local function WGRGearFinderRender(
                                 local rows = math.max(1, math.ceil(count / maxPerRow))
                                 local rowStep = 55 + (multipleChoices and 20 or 0)
 
-                                for i, record in ipairs(cfg.mainOptions) do
+                                for i, record in ipairs(mainOptions) do
                                     local row = math.floor((i - 1) / maxPerRow)
                                     local col = (i - 1) % maxPerRow
                                     local rowCount = math.min(maxPerRow, count - (row * maxPerRow))
@@ -6660,8 +7128,8 @@ local function WGRGearFinderRender(
                                 -- Paired setups remain two independent choice groups.
                                 -- Left actions always target Main Hand; right actions target Off Hand.
                                 local perSide = 2
-                                local mainRows = math.max(1, math.ceil(#cfg.mainOptions / perSide))
-                                local offRows = math.max(1, math.ceil(#cfg.offOptions / perSide))
+                                local mainRows = math.max(1, math.ceil(#mainOptions / perSide))
+                                local offRows = math.max(1, math.ceil(#offOptions / perSide))
                                 local rows = math.max(mainRows, offRows)
                                 local optionStep = 36
                                 local sideWidth = math.min(88, math.max(optionStep, math.floor((columnWidth - 28) / 2)))
@@ -6672,8 +7140,8 @@ local function WGRGearFinderRender(
                                 local plusLeft = groupLeft + sideWidth
                                 local offLeft = plusLeft + plusWidth
 
-                                local mainMultiple = #cfg.mainOptions > 1
-                                local offMultiple = #cfg.offOptions > 1
+                                local mainMultiple = #mainOptions > 1
+                                local offMultiple = #offOptions > 1
                                 local selectHeight = (mainMultiple or offMultiple) and 20 or 0
 
                                 -- When only one side has CHOOSE ONE, reserve that
@@ -6683,16 +7151,16 @@ local function WGRGearFinderRender(
                                 local mainActionY = lineY
                                 local offActionY = lineY
                                 if selectHeight > 0 then
-                                    if #cfg.mainOptions == 1 and not mainMultiple then
+                                    if #mainOptions == 1 and not mainMultiple then
                                         mainActionY = lineY - selectHeight
                                     end
-                                    if #cfg.offOptions == 1 and not offMultiple then
+                                    if #offOptions == 1 and not offMultiple then
                                         offActionY = lineY - selectHeight
                                     end
                                 end
 
-                                local mainActionHeight = AddWeaponSingleAction(mainLeft, mainActionY, sideWidth, cfg.mainOptions, 16)
-                                local offActionHeight = AddWeaponSingleAction(offLeft, offActionY, sideWidth, cfg.offOptions, 17)
+                                local mainActionHeight = AddWeaponSingleAction(mainLeft, mainActionY, sideWidth, mainOptions, 16)
+                                local offActionHeight = AddWeaponSingleAction(offLeft, offActionY, sideWidth, offOptions, 17)
                                 local actionHeight = math.max(mainActionHeight, offActionHeight)
                                 local itemsTopY = lineY - actionHeight - selectHeight
                                 local rowStep = 55 + ((mainMultiple or offMultiple) and 20 or 0)
@@ -6731,8 +7199,8 @@ local function WGRGearFinderRender(
                                     end
                                 end
 
-                                RenderSide(cfg.mainOptions, mainLeft, 16, mainMultiple)
-                                RenderSide(cfg.offOptions, offLeft, 17, offMultiple)
+                                RenderSide(mainOptions, mainLeft, 16, mainMultiple)
+                                RenderSide(offOptions, offLeft, 17, offMultiple)
 
                                 local plus = content:CreateFontString(nil, "OVERLAY", "GameFontNormal")
                                 plus:SetPoint(
@@ -7333,6 +7801,11 @@ local function WGRGearFinderRender(
         for _, recipient
             in ipairs(recipientNames)
         do
+            local recipientDisplayName =
+                WGRDataFormatCharacterDisplayName
+                and WGRDataFormatCharacterDisplayName(recipient)
+                or recipient
+
             local recipientLabel =
                 content:CreateFontString(
                     nil,
@@ -7357,7 +7830,7 @@ local function WGRGearFinderRender(
             )
 
             recipientLabel:SetText(
-                recipient
+                recipientDisplayName
             )
 
             WGRGearFinderTrackChild(
@@ -7374,7 +7847,7 @@ local function WGRGearFinderRender(
                 y + 4,
                 "Move to Bags",
                 "item(s) for "
-                    .. tostring(recipient),
+                    .. tostring(recipientDisplayName),
                 false
             )
 
@@ -7387,7 +7860,7 @@ local function WGRGearFinderRender(
                 y + 4,
                 "Move to Warbank",
                 "item(s) for "
-                    .. tostring(recipient),
+                    .. tostring(recipientDisplayName),
                 false
             )
 
@@ -7664,21 +8137,46 @@ local function WGRGearFinderRender(
             )
 
         local bagSendCount = 0
+        local bagWarbandOnlyCount = 0
         local personalBankSendCount = 0
+        local personalBankWarbandOnlyCount = 0
         local warbankSendCount = 0
 
         for _, record
             in ipairs(uniqueOnward)
         do
+            local destination =
+                record.recommendation
+                and record.recommendation.name
+                or nil
+            local transport =
+                destination
+                and WGRGetGearTransportPolicy
+                and WGRGetGearTransportPolicy(
+                    record.binding,
+                    destination
+                )
+                or WGR_TRANSPORT_MAIL_OR_WBK
+
             if record.source == "BAGS" then
-                bagSendCount =
-                    bagSendCount + 1
+                if transport == WGR_TRANSPORT_WBK_ONLY then
+                    bagWarbandOnlyCount =
+                        bagWarbandOnlyCount + 1
+                else
+                    bagSendCount =
+                        bagSendCount + 1
+                end
             elseif record.source == "PERSONAL_BANK" then
                 -- Red/SEND ONWARDS gear in PBK remains actionable outgoing
-                -- work. Track it independently so BAG-only Mail Router
-                -- refreshes cannot erase the PBK reminder.
-                personalBankSendCount =
-                    personalBankSendCount + 1
+                -- work. Split the one transport exception (off-realm BoE)
+                -- so To Do can direct that copy to WBK instead of Mail Router.
+                if transport == WGR_TRANSPORT_WBK_ONLY then
+                    personalBankWarbandOnlyCount =
+                        personalBankWarbandOnlyCount + 1
+                else
+                    personalBankSendCount =
+                        personalBankSendCount + 1
+                end
             elseif record.source
                 == "WARBAND_BANK"
             then
@@ -7720,7 +8218,12 @@ local function WGRGearFinderRender(
             warbankSendCount,
             WGRGearFinderWarbandBankOpen
                 == true,
-            observedPersonalBankSendCount
+            observedPersonalBankSendCount,
+            bagWarbandOnlyCount,
+            WGRGearFinderPersonalBankOpen
+                == true
+                and personalBankWarbandOnlyCount
+                or nil
         )
     end
 end
@@ -7775,7 +8278,9 @@ function WGRGearFinderGetHolderBoundCleanupCandidates(source,cooperate)
     return holderBound,outgoing,nil
 end
 
-local function WGRGearFinderCollectCurrentPersonalBankOutgoing()
+local function WGRGearFinderCollectCurrentPersonalBankOutgoing(
+    wantedTransport
+)
     if not WGRGearFinderIsPersonalBankAvailable() then
         return {}
     end
@@ -7801,6 +8306,16 @@ local function WGRGearFinderCollectCurrentPersonalBankOutgoing()
             )
             or nil
 
+        local transport =
+            recommendation
+            and recommendation.name
+            and WGRGetGearTransportPolicy
+            and WGRGetGearTransportPolicy(
+                record.binding,
+                recommendation.name
+            )
+            or WGR_TRANSPORT_MAIL_OR_WBK
+
         if recommendation
             and recommendation.name
             and not (WGRStorageCleanupIsDisposeCopy and
@@ -7814,6 +8329,10 @@ local function WGRGearFinderCollectCurrentPersonalBankOutgoing()
                 or recommendation.kind == "future_upgrade"
                 or recommendation.kind == "holder"
                 or recommendation.kind == "unknown"
+            )
+            and (
+                not wantedTransport
+                or transport == wantedTransport
             )
         then
             outgoing[
@@ -7848,7 +8367,9 @@ local function WGRGearFinderRefreshOutgoingTodoAfterMove()
     end
 end
 
-function WGRGearFinderMoveCurrentPersonalBankOutgoingToBags()
+function WGRGearFinderMoveCurrentPersonalBankOutgoingToBags(
+    wantedTransport
+)
     if not WGRGearFinderIsPersonalBankAvailable() then
         print(
             "|cffff5555WBGR:|r Open Personal Bank before moving routed items."
@@ -7857,7 +8378,9 @@ function WGRGearFinderMoveCurrentPersonalBankOutgoingToBags()
     end
 
     local records =
-        WGRGearFinderCollectCurrentPersonalBankOutgoing()
+        WGRGearFinderCollectCurrentPersonalBankOutgoing(
+            wantedTransport
+        )
 
     if #records == 0 then
         WGRGearFinderRefreshOutgoingTodoAfterMove()
@@ -7872,7 +8395,9 @@ function WGRGearFinderMoveCurrentPersonalBankOutgoingToBags()
     WGRGearFinderRefreshOutgoingTodoAfterMove()
 end
 
-function WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband()
+function WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband(
+    wantedTransport
+)
     if not WGRGearFinderIsPersonalBankAvailable() then
         print(
             "|cffff5555WBGR:|r Open Personal Bank before moving routed items."
@@ -7888,7 +8413,9 @@ function WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband()
     end
 
     local records =
-        WGRGearFinderCollectCurrentPersonalBankOutgoing()
+        WGRGearFinderCollectCurrentPersonalBankOutgoing(
+            wantedTransport
+        )
 
     if #records == 0 then
         WGRGearFinderRefreshOutgoingTodoAfterMove()
@@ -7903,7 +8430,9 @@ function WGRGearFinderDepositCurrentPersonalBankOutgoingToWarband()
     WGRGearFinderRefreshOutgoingTodoAfterMove()
 end
 
-function WGRGearFinderDepositCurrentOutgoingToWarband()
+function WGRGearFinderDepositCurrentOutgoingToWarband(
+    wantedTransport
+)
     if not WGRGearFinderIsWarbandBankAvailable() then
         print(
             "|cffff5555WBGR:|r Open the Warband Bank before depositing routed items."
@@ -7924,14 +8453,34 @@ function WGRGearFinderDepositCurrentOutgoingToWarband()
         for slotID = 1, slots do
             local itemLink = C_Container.GetContainerItemLink(bagID, slotID)
 
+            local binding =
+                itemLink
+                and WGRGetTransferableContainerItemBinding
+                and WGRGetTransferableContainerItemBinding(
+                    bagID,
+                    slotID,
+                    itemLink
+                )
+                or nil
+
             if itemLink
                 and WGRGearFinderIsSupportedGear(itemLink)
-                and IsTransferableContainerItem(bagID, slotID, itemLink)
+                and binding
             then
                 local recommendation =
                     WGRBuildLoadedItemRecommendation
                     and WGRBuildLoadedItemRecommendation(itemLink)
                     or nil
+
+                local transport =
+                    recommendation
+                    and recommendation.name
+                    and WGRGetGearTransportPolicy
+                    and WGRGetGearTransportPolicy(
+                        binding,
+                        recommendation.name
+                    )
+                    or WGR_TRANSPORT_MAIL_OR_WBK
 
                 if recommendation
                     and recommendation.name
@@ -7947,12 +8496,17 @@ function WGRGearFinderDepositCurrentOutgoingToWarband()
                         or recommendation.kind == "holder"
                         or recommendation.kind == "unknown"
                     )
+                    and (
+                        not wantedTransport
+                        or transport == wantedTransport
+                    )
                 then
                     carried[#carried + 1] = {
                         itemLink = itemLink,
                         bagID = bagID,
                         slotID = slotID,
                         source = "BAGS",
+                        binding = binding,
                     }
                 end
             end
@@ -7985,6 +8539,12 @@ function WGRScheduleGearFinderRefresh(
 
     local frame =
         WGRGearFinderFrame
+
+    if frame then
+        frame.WGRGearFinderNeedsRefresh = true
+        if frame.WGRGatherGearInvalidate then frame.WGRGatherGearInvalidate() end
+        if frame.WGRGearSearchInvalidate then frame.WGRGearSearchInvalidate() end
+    end
 
     if not frame
         or not frame.gearFinderPage
@@ -8019,9 +8579,15 @@ function WGRScheduleGearFinderRefresh(
                 and currentFrame.gearFinderPage:IsVisible()
             then
                 local perfStart = WGRPerfNow and WGRPerfNow() or 0
-                WGRRefreshGearFinder(
-                    currentFrame
-                )
+                if currentFrame.ShowGearFinderView then
+                    currentFrame.ShowGearFinderView(
+                        currentFrame.WGRGearFinderActiveView or "RECOMMENDATIONS",
+                        true,
+                        false
+                    )
+                else
+                    WGRRefreshGearFinder(currentFrame)
+                end
                 if perfStart > 0 and WGRPerfNow and WGRPerfRecord then
                     WGRPerfRecord(
                         "gear_finder_refresh",
@@ -8121,7 +8687,7 @@ function WGRRefreshGearFinder(
         or not character
     then
         frame.gearFinderSummary:SetText(
-            "Unable to read the current character from DataStore."
+            "Unable to read the current character data."
         )
         return
     end
@@ -8283,6 +8849,7 @@ function WGRRefreshGearFinder(
             {},
             specs
         )
+        frame.WGRGearFinderNeedsRefresh = false
         frame.gearFinderSummary:SetText(
             "Scan Complete: 0 eligible gear items"
         )
@@ -8330,6 +8897,7 @@ function WGRRefreshGearFinder(
             {},
             specs
         )
+        frame.WGRGearFinderNeedsRefresh = false
         frame.gearFinderSummary:SetText(
             "Scan Complete: 0 eligible gear items"
         )
@@ -8361,6 +8929,7 @@ function WGRRefreshGearFinder(
                 records,
                 specs
             )
+            frame.WGRGearFinderNeedsRefresh = false
 
             frame.gearFinderSummary:SetText(
                 string.format(
@@ -8524,6 +9093,8 @@ function WGRRefreshGearFinder(
                                         item.slotID,
                                     source =
                                         item.source,
+                                    binding =
+                                        item.binding,
                                     group =
                                         resultGroup,
                                     equipLoc =
@@ -8590,6 +9161,8 @@ function WGRCreateGearFinderPage(
 
     frame.gearFinderPage =
         page
+
+    frame.WGRGearFinderNeedsRefresh = true
 
     WGRGearFinderFrame =
         frame
@@ -8770,6 +9343,18 @@ function WGRCreateGearFinderPage(
                 "  |  Mail |TInterface\\DialogFrame\\UI-Dialog-Icon-AlertNew:14:14|t Not Retrieved"
         end
 
+        local warbandStatus = WGRGearFinderWarbandBankOpen
+            and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t"
+            or "|TInterface\\RaidFrame\\ReadyCheck-Waiting:14:14|t"
+        if WGRGearFinderCurrentCharacterRemoved() then
+            sourceStatus:SetText(
+                "Sources: Local EQ/Bags/PBK excluded (Removed)"
+                .. "  |  Warband Bank " .. warbandStatus
+                .. mailStatus
+            )
+            return
+        end
+
         sourceStatus:SetText(
             "Sources: Equipped |TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t"
             .. "  |  Bags |TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t"
@@ -8779,12 +9364,7 @@ function WGRCreateGearFinderPage(
                 and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t"
                 or "|TInterface\\RaidFrame\\ReadyCheck-Waiting:14:14|t"
             )
-            .. "  |  Warband Bank "
-            .. (
-                WGRGearFinderWarbandBankOpen
-                and "|TInterface\\RaidFrame\\ReadyCheck-Ready:14:14|t"
-                or "|TInterface\\RaidFrame\\ReadyCheck-Waiting:14:14|t"
-            )
+            .. "  |  Warband Bank " .. warbandStatus
             .. mailStatus
         )
     end
@@ -8916,9 +9496,27 @@ function WGRCreateGearFinderPage(
         function()
             WGRGearFinderPollElapsed = 0
 
-            WGRRefreshGearFinder(
-                frame
-            )
+            -- v0.73as: never run a full Recommendations scan inside the
+            -- Show() call. The selected Gear Finder sub-view is allowed to
+            -- paint its retained content first, then refreshes only if its
+            -- underlying data was marked dirty while hidden.
+            local function RefreshActiveView()
+                if not page:IsVisible() or not frame:IsShown() then return end
+                if frame.ShowGearFinderView then
+                    frame.ShowGearFinderView(
+                        frame.WGRGearFinderActiveView or "RECOMMENDATIONS",
+                        true,
+                        false
+                    )
+                elseif frame.WGRGearFinderNeedsRefresh ~= false then
+                    WGRRefreshGearFinder(frame)
+                end
+            end
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0,RefreshActiveView)
+            else
+                RefreshActiveView()
+            end
         end
     )
 
@@ -9285,10 +9883,23 @@ WGRGearFinderEventFrame:SetScript(
             return
         end
 
+        -- Removed characters ignore their own local inventory/spec/equipment.
+        -- Do not launch Recommendations rebuilds for those local-only events;
+        -- the normal WBK signature watcher below still notices shared-bank
+        -- changes and refreshes Recommendations when account-owned stock moves.
+        if WGRGearFinderCurrentCharacterRemoved() and
+            (event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED"
+             or event == "PLAYERBANKSLOTS_CHANGED"
+             or event == "PLAYER_EQUIPMENT_CHANGED"
+             or event == "PLAYER_SPECIALIZATION_CHANGED") then
+            return
+        end
+
         -- Equipping can convert Warbound/BoE gear into Soulbound gear without
         -- changing the item's hyperlink. Drop the physical-slot binding cache
         -- so the next Gear Finder refresh re-reads authoritative binding data.
         if event == "PLAYER_EQUIPMENT_CHANGED" then
+            WGRGearFinderRecentGetAnchor = nil
             WGRGearFinderClearBindingCache()
         end
 

@@ -82,6 +82,8 @@ SlashCmdList[
             "cleanup_manual_capture",
             "cleanup_manual_retry",
             "cleanup_merchant_reconcile",
+            "cleanup_local_explicit",
+            "cleanup_account_fastpath",
             "gear_finder_ignored_locations",
             "gear_finder_bag_scan",
             "gear_finder_bag_signature",
@@ -872,15 +874,14 @@ SlashCmdList[
             return
         end
 
-        local key =
-            string.lower(
-                requestedName
-            )
+        local key = WGRDataGetCanonicalCharacterKey
+            and WGRDataGetCanonicalCharacterKey(requestedName)
+            or string.lower(requestedName)
 
-        local byCharacter =
-            WarboundGearRouterDB.specWeaponBaselines[
-                key
-            ]
+        local byCharacter = WGRDataGetCharacterMapValue
+            and WGRDataGetCharacterMapValue(
+                WarboundGearRouterDB.specWeaponBaselines, requestedName, true)
+            or WarboundGearRouterDB.specWeaponBaselines[key]
 
         if byCharacter then
             byCharacter[
@@ -891,9 +892,12 @@ SlashCmdList[
                 byCharacter
             )
             then
-                WarboundGearRouterDB.specWeaponBaselines[
-                    key
-                ] = nil
+                if WGRDataClearCharacterMapValue then
+                    WGRDataClearCharacterMapValue(
+                        WarboundGearRouterDB.specWeaponBaselines, requestedName)
+                else
+                    WarboundGearRouterDB.specWeaponBaselines[key] = nil
+                end
             end
         end
 
@@ -916,17 +920,19 @@ SlashCmdList[
                 "player"
             )
 
-        local key =
-            requestedName
-            and string.lower(
-                requestedName
-            )
-            or nil
+        local key = requestedName and (
+            WGRDataGetCanonicalCharacterKey
+            and WGRDataGetCanonicalCharacterKey(requestedName)
+            or string.lower(requestedName)
+        ) or nil
 
         if key then
-            WarboundGearRouterDB.specWeaponBaselines[
-                key
-            ] = nil
+            if WGRDataClearCharacterMapValue then
+                WGRDataClearCharacterMapValue(
+                    WarboundGearRouterDB.specWeaponBaselines, requestedName)
+            else
+                WarboundGearRouterDB.specWeaponBaselines[key] = nil
+            end
 
             print(
                 "|cff00ff00WBGR:|r Cleared saved spec weapon baselines for "
@@ -948,19 +954,18 @@ SlashCmdList[
                 "player"
             )
 
-        local key =
-            requestedName
-            and string.lower(
-                requestedName
-            )
-            or nil
+        local key = requestedName and (
+            WGRDataGetCanonicalCharacterKey
+            and WGRDataGetCanonicalCharacterKey(requestedName)
+            or string.lower(requestedName)
+        ) or nil
 
-        local data =
-            key
-            and WarboundGearRouterDB.specWeaponBaselines[
-                key
-            ]
-            or nil
+        local data = requestedName and (
+            WGRDataGetCharacterMapValue
+            and WGRDataGetCharacterMapValue(
+                WarboundGearRouterDB.specWeaponBaselines, requestedName, true)
+            or (key and WarboundGearRouterDB.specWeaponBaselines[key])
+        ) or nil
 
         print(
             "|cff00ff00WBGR Spec Weapon Baselines:|r "

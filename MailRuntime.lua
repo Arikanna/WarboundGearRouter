@@ -6,7 +6,7 @@
 -- ============================================================
 WGRMail = {
     frame=nil, rows={}, destinations={}, prepareAll=false,
-    waitingForSend=false, preparedRecipient=nil, preparedSubject=nil, preparedCount=0, mailboxOpen=false,
+    waitingForSend=false, preparedRecipient=nil, preparedRecipientDisplay=nil, preparedSubject=nil, preparedCount=0, mailboxOpen=false,
     preparedAttachmentLinks=nil, preparedAttachmentCounts=nil,
     preparedReady=false, preparedStableSince=nil, preparedStableChecks=0,
     removingPreparedAttachment=false,
@@ -82,24 +82,95 @@ local function WGRMailNormalizeCharacterName(name)
     return clean
 end
 
+local function WGRMailCanonicalSenderKey(name, recipientIdentity)
+    if not name or tostring(name) == "" then
+        return nil
+    end
+
+    local canonical =
+        WGRDataResolveMailboxCharacterIdentity
+        and WGRDataResolveMailboxCharacterIdentity(name, recipientIdentity)
+        or (
+            WGRDataGetCanonicalCharacterIdentity
+            and WGRDataGetCanonicalCharacterIdentity(name)
+            or name
+        )
+
+    if not canonical or tostring(canonical) == "" then
+        return nil
+    end
+
+    return string.lower(tostring(canonical))
+end
+
+local function WGRMailCanonicalCharactersMatch(a, b, recipientIdentity)
+    local aKey = WGRMailCanonicalSenderKey(a, recipientIdentity)
+    local bKey = WGRMailCanonicalSenderKey(b, recipientIdentity)
+    return aKey ~= nil and bKey ~= nil and aKey == bKey
+end
+
 local function WGRMailResolveTrackedRecipient(name)
-    local shortName = WGRMailNormalizeCharacterName(name)
-    if not shortName then
+    if not name or tostring(name) == "" then
         return nil
     end
 
-    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(shortName) then
+    local raw = strtrim(tostring(name))
+    if raw == "" then
         return nil
     end
 
-    local targetKey = string.lower(shortName)
+    local rawKey = string.lower(raw)
+    local roster = GetRoutingPriority and GetRoutingPriority() or {}
 
-    for _, rosterName in ipairs(GetRoutingPriority and GetRoutingPriority() or {}) do
-        local rosterShort = WGRMailNormalizeCharacterName(rosterName)
-        if rosterShort and string.lower(rosterShort) == targetKey then
-            if not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(rosterName)) then
-                return rosterName
+    -- First resolve the exact operational address supplied to Blizzard. This is
+    -- the authoritative boundary for mail: local characters address as Name,
+    -- off-realm characters address as full Name-Realm. Comparing the actual
+    -- SendMail recipient against the existing address helper keeps duplicate
+    -- names unambiguous without inventing a mail-specific identity system.
+    for _, rosterName in ipairs(roster) do
+        if not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(rosterName)) then
+            local address =
+                WGRDataGetCharacterAddress
+                and WGRDataGetCharacterAddress(rosterName)
+                or rosterName
+
+            if address
+                and string.lower(strtrim(tostring(address))) == rawKey
+            then
+                return
+                    WGRDataGetCanonicalCharacterIdentity
+                    and WGRDataGetCanonicalCharacterIdentity(rosterName)
+                    or rosterName
             end
+        end
+    end
+
+    -- Internal callers can already hold a canonical identity. A bare legacy
+    -- name is accepted only when the shared identity layer can prove it is not
+    -- ambiguous; duplicate short names are never guessed.
+    if WGRDataIsAmbiguousLegacyName
+        and WGRDataIsAmbiguousLegacyName(raw)
+    then
+        return nil
+    end
+
+    local canonical =
+        WGRDataGetCanonicalCharacterIdentity
+        and WGRDataGetCanonicalCharacterIdentity(raw)
+        or raw
+
+    for _, rosterName in ipairs(roster) do
+        if not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(rosterName))
+            and (
+                WGRDataCharactersEqual
+                and WGRDataCharactersEqual(rosterName, canonical)
+                or string.lower(tostring(rosterName)) == string.lower(tostring(canonical))
+            )
+        then
+            return
+                WGRDataGetCanonicalCharacterIdentity
+                and WGRDataGetCanonicalCharacterIdentity(rosterName)
+                or rosterName
         end
     end
 
@@ -307,7 +378,10 @@ local function WGRMailCommitGearSend(recipient, draft)
     entry.name = trackedRecipient
     entry.items = entry.items or {}
 
-    local sender = UnitName("player")
+    local sender =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     local now = time()
 
     for _, item in ipairs(items) do
@@ -338,9 +412,20 @@ local function WGRMailRefreshReturnCache()
     if not WGRMail then return end
 
     local tracking = WGRMailGearTrackingTable()
-    local currentName = WGRMailNormalizeCharacterName(UnitName("player"))
-    local currentKey = currentName and string.lower(currentName) or nil
-    local currentEntry = currentKey and tracking[currentKey] or nil
+    local currentName =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
+    local currentEntry, currentKey = nil, nil
+    if currentName then
+        if WGRDataGetCharacterMapValue then
+            currentEntry, currentKey =
+                WGRDataGetCharacterMapValue(tracking, currentName, true)
+        else
+            currentKey = string.lower(tostring(currentName))
+            currentEntry = tracking[currentKey]
+        end
+    end
 
     -- Match inbox attachments against already-tracked MAIL state whenever the
     -- current recipient is tracked.  Removed characters intentionally have no
@@ -467,8 +552,12 @@ local function WGRMailPendingReturnStillInInbox(pending)
         return false
     end
 
+    local currentRecipient =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     local targetSender =
-        WGRMailNormalizeCharacterName(pending.sender)
+        WGRMailCanonicalSenderKey(pending.sender, currentRecipient)
     local needed = {}
     for _, item in ipairs(pending.items) do
         local identityKey =
@@ -487,12 +576,12 @@ local function WGRMailPendingReturnStillInInbox(pending)
         local sender = nil
         if GetInboxHeaderInfo then
             local _, _, headerSender = GetInboxHeaderInfo(mailIndex)
-            sender = WGRMailNormalizeCharacterName(headerSender)
+            sender = WGRMailCanonicalSenderKey(headerSender, currentRecipient)
         end
 
         if not targetSender
             or not sender
-            or string.lower(sender) == string.lower(targetSender)
+            or sender == targetSender
         then
             local found = {}
             for attachmentIndex = 1, (ATTACHMENTS_MAX_RECEIVE or 16) do
@@ -563,9 +652,20 @@ local function WGRMailFinalizePendingReturn()
     end
 
     local tracking = WGRMailGearTrackingTable()
-    local currentName = WGRMailNormalizeCharacterName(UnitName("player"))
-    local currentKey = currentName and string.lower(currentName) or nil
-    local currentEntry = currentKey and tracking[currentKey] or nil
+    local currentName =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
+    local currentEntry, currentKey = nil, nil
+    if currentName then
+        if WGRDataGetCharacterMapValue then
+            currentEntry, currentKey =
+                WGRDataGetCharacterMapValue(tracking, currentName, true)
+        else
+            currentKey = string.lower(tostring(currentName))
+            currentEntry = tracking[currentKey]
+        end
+    end
 
     -- Remove the returned copies from the current tracked recipient, if any.
     if currentEntry and type(currentEntry.items) == "table" then
@@ -657,7 +757,7 @@ local function WGRMailFinalizePendingReturn()
     return committed
 end
 
-local function WGRMailInboxAttachmentMultiset()
+local function WGRMailInboxAttachmentMultiset(recipientIdentity)
     local actual = {}
     local returned = {}
     local inboxCount =
@@ -670,7 +770,7 @@ local function WGRMailInboxAttachmentMultiset()
             GetInboxHeaderInfo(mailIndex)
 
         local senderKey =
-            string.lower(WGRMailNormalizeCharacterName(sender) or "")
+            WGRMailCanonicalSenderKey(sender, recipientIdentity) or ""
 
         for attachmentIndex = 1, (ATTACHMENTS_MAX_RECEIVE or 16) do
             local itemLink =
@@ -709,7 +809,10 @@ function WGRMailReconcileTrackedGearInbox()
         return
     end
 
-    local currentName = UnitName("player")
+    local currentName =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     local currentTracked = WGRMailResolveTrackedRecipient(currentName)
     if not currentTracked then
         return
@@ -718,7 +821,7 @@ function WGRMailReconcileTrackedGearInbox()
     local tracking = WGRMailGearTrackingTable()
     local currentKey = string.lower(currentTracked)
     local entry = tracking[currentKey]
-    local actual, returned, inboxCount = WGRMailInboxAttachmentMultiset()
+    local actual, returned, inboxCount = WGRMailInboxAttachmentMultiset(currentTracked)
     local changed = false
 
     -- Returned mail becomes physically held by the original sender's MAIL.
@@ -727,15 +830,15 @@ function WGRMailReconcileTrackedGearInbox()
     if #returned > 0 then
         for _, returnedItem in ipairs(returned) do
             local returnLink = returnedItem.itemLink
-            local returnFrom = WGRMailNormalizeCharacterName(returnedItem.sender)
-            local currentShort = WGRMailNormalizeCharacterName(currentTracked)
+            local returnFrom = WGRMailCanonicalSenderKey(returnedItem.sender, currentTracked)
+            local currentKeyIdentity = WGRMailCanonicalSenderKey(currentTracked, currentTracked)
 
             for destinationKey, destinationEntry in pairs(tracking) do
                 if destinationKey ~= currentKey and type(destinationEntry) == "table" then
                     for index = #(destinationEntry.items or {}), 1, -1 do
                         local item = destinationEntry.items[index]
-                        local originalSender = WGRMailNormalizeCharacterName(item.sender)
-                        local destinationName = WGRMailNormalizeCharacterName(destinationEntry.name)
+                        local originalSender = WGRMailCanonicalSenderKey(item.sender, currentTracked)
+                        local destinationName = WGRMailCanonicalSenderKey(destinationEntry.name, currentTracked)
 
                         if (
                                 item.itemLink == returnLink
@@ -746,12 +849,12 @@ function WGRMailReconcileTrackedGearInbox()
                                 )
                             )
                             and originalSender
-                            and currentShort
-                            and string.lower(originalSender) == string.lower(currentShort)
+                            and currentKeyIdentity
+                            and originalSender == currentKeyIdentity
                             and (
                                 not returnFrom
                                 or not destinationName
-                                or string.lower(returnFrom) == string.lower(destinationName)
+                                or returnFrom == destinationName
                             )
                         then
                             table.remove(destinationEntry.items, index)
@@ -795,7 +898,7 @@ function WGRMailReconcileTrackedGearInbox()
 
         for _, item in ipairs(entry.items) do
             local senderKey =
-                string.lower(WGRMailNormalizeCharacterName(item.sender) or "")
+                WGRMailCanonicalSenderKey(item.sender, currentTracked) or ""
             local matchKey = senderKey .. "\031" .. tostring(item.gearKey or "")
             local available = counts[matchKey] or 0
 
@@ -1028,6 +1131,7 @@ local function WGRMailStop(text)
     WGRMail.prepareAll=false
     WGRMail.waitingForSend=false
     WGRMail.preparedRecipient=nil
+    WGRMail.preparedRecipientDisplay=nil
     WGRMail.preparedSubject=nil
     WGRMail.preparedCount=0
     WGRMail.preparedAttachmentLinks=nil
@@ -1255,7 +1359,7 @@ local function WGRMailDraftClear()
     return true
 end
 
-local function WGRMailEvaluateItem(
+local function WGRMailEvaluateItemUncached(
     itemLink
 )
     if not itemLink then
@@ -1583,8 +1687,11 @@ local function WGRMailDestination(result)
     then
         return nil
     end
-    local me=UnitName("player")
-    if me and string.lower(me)==string.lower(result.name) then return nil end
+    if WGRDataIsCurrentCharacter
+        and WGRDataIsCurrentCharacter(result.name)
+    then
+        return nil
+    end
     return result.name
 end
 
@@ -1605,16 +1712,33 @@ local function WGRMailPriority(name)
     return 999999
 end
 
+local function WGRMailEvaluateItem(itemLink,evaluationCache)
+    if not itemLink then return nil end
+    if evaluationCache and evaluationCache[itemLink] then
+        return evaluationCache[itemLink]
+    end
+    local result=WGRMailEvaluateItemUncached(itemLink)
+    if evaluationCache and result then
+        evaluationCache[itemLink]=result
+    end
+    return result
+end
+
 local function WGRMailBagItems()
     local items={}
     for bag=0,4 do
         local slots=C_Container.GetContainerNumSlots(bag)
         for slot=1,slots do
             local link=C_Container.GetContainerItemLink(bag,slot)
-            if link and IsTransferableContainerItem(bag,slot,link)
+            local binding=
+                link
+                and WGRGetTransferableContainerItemBinding
+                and WGRGetTransferableContainerItemBinding(bag,slot,link)
+                or nil
+            if link and binding
                 and not (WGRStorageCleanupIsDisposeCopy and
                     WGRStorageCleanupIsDisposeCopy(bag,slot,link)) then
-                items[#items+1]={bagID=bag,slotID=slot,itemLink=link}
+                items[#items+1]={bagID=bag,slotID=slot,itemLink=link,binding=binding}
             end
         end
     end
@@ -1657,15 +1781,15 @@ local function WGRMailCanViewPersonalBank()
     return false
 end
 
-local function WGRMailCountPersonalBankOutgoing()
+local function WGRMailCountPersonalBankOutgoing(evaluationCache)
     if not WGRMailCanViewPersonalBank() then
-        return nil
+        return nil, nil
     end
 
     if not C_Bank
         or not C_Bank.FetchPurchasedBankTabIDs
     then
-        return nil
+        return nil, nil
     end
 
     local ok, tabIDs =
@@ -1677,10 +1801,11 @@ local function WGRMailCountPersonalBankOutgoing()
     if not ok
         or type(tabIDs) ~= "table"
     then
-        return nil
+        return nil, nil
     end
 
-    local count = 0
+    local mailOrWbkCount = 0
+    local wbkOnlyCount = 0
 
     for _, bagID
         in ipairs(tabIDs)
@@ -1698,18 +1823,25 @@ local function WGRMailCountPersonalBankOutgoing()
                     slotID
                 )
 
-            if itemLink
-                and IsTransferableContainerItem(
+            local binding =
+                itemLink
+                and WGRGetTransferableContainerItemBinding
+                and WGRGetTransferableContainerItemBinding(
                     bagID,
                     slotID,
                     itemLink
                 )
+                or nil
+
+            if itemLink
+                and binding
                 and not (WGRStorageCleanupIsDisposeCopy and
                     WGRStorageCleanupIsDisposeCopy(bagID,slotID,itemLink))
             then
                 local result =
                     WGRMailEvaluateItem(
-                        itemLink
+                        itemLink,
+                        evaluationCache
                     )
 
                 local destination =
@@ -1718,14 +1850,27 @@ local function WGRMailCountPersonalBankOutgoing()
                     )
 
                 if destination then
-                    count = count + 1
+                    local transport =
+                        WGRGetGearTransportPolicy
+                        and WGRGetGearTransportPolicy(
+                            binding,
+                            destination
+                        )
+                        or WGR_TRANSPORT_MAIL_OR_WBK
+
+                    if transport == WGR_TRANSPORT_WBK_ONLY then
+                        wbkOnlyCount = wbkOnlyCount + 1
+                    else
+                        mailOrWbkCount = mailOrWbkCount + 1
+                    end
                 end
             end
         end
     end
 
-    return count
+    return mailOrWbkCount, wbkOnlyCount
 end
+
 
 local WGRMailPrepareDestination
 local WGRMailPrepareNext
@@ -1743,12 +1888,20 @@ function WGRMailUpdateDisposeButtons()
         local recipient=settings and (binding=='WARBAND' and
             settings.warboundRecipient or settings.boeRecipient) or nil
         local valid=recipient and recipient~='CURRENT' and recipient~=''
-        -- Recipient validation is repeated by the authoritative preparation
-        -- function. This UI is only an affordance, not a safety boundary.
-        button:SetText(string.format('%s DISPOSE (%d)',
-            binding=='WARBAND' and 'Warbound' or 'BoE',count))
-        button:SetEnabled(count>0 and valid and WGRMail.mailboxOpen)
-        if count>0 then has=true end
+        local mailAllowed=valid and
+            (not WGRGearTransportAllowsMail or
+                WGRGearTransportAllowsMail(binding,recipient))
+        -- Recipient and transport validation are repeated by the authoritative
+        -- preparation function. This UI is only an affordance, not a safety boundary.
+        if count>0 and valid and not mailAllowed then
+            button:SetText(string.format('%s DISPOSE (WBK only)',
+                binding=='WARBAND' and 'Warbound' or 'BoE'))
+        else
+            button:SetText(string.format('%s DISPOSE (%d)',
+                binding=='WARBAND' and 'Warbound' or 'BoE',count))
+        end
+        button:SetEnabled(count>0 and valid and mailAllowed and WGRMail.mailboxOpen)
+        if count>0 and valid and mailAllowed then has=true end
     end
     return has
 end
@@ -1777,7 +1930,11 @@ local function WGRMailUpdateRows()
             -((i-1)*27)
         )
         row.destinationName=d.name
-        row:SetText(string.format("%s  -  %d",d.name,d.count))
+        local destinationDisplayName =
+            WGRDataFormatCharacterDisplayName
+            and WGRDataFormatCharacterDisplayName(d.name)
+            or d.name
+        row:SetText(string.format("%s  -  %d",destinationDisplayName,d.count))
         row:SetScript("OnClick",function(self)
             if WGRMail.prepareAll then
                 WGRMailStatus("Stop Prepare All before selecting a destination.",1,.65,.2)
@@ -1845,6 +2002,8 @@ WGRMailScan = function(
                 0,
                 nil,
                 false,
+                0,
+                0,
                 0
             )
         end
@@ -1858,17 +2017,27 @@ WGRMailScan = function(
         return
     end
 
+    -- v0.73ar: a consolidated Mail/To Do scan evaluates many items against
+    -- the same roster. Use the existing short-lived routing cache and share
+    -- duplicate exact-item recommendations across Bags/PBK for this scan only.
+    if WGRBeginRoutingEvaluationCache then
+        WGRBeginRoutingEvaluationCache()
+    end
+    local evaluationCache = {}
+
     local items =
         WGRMailBagItems()
 
     local grouped = {}
+    local bagWarbandOnlyCount = 0
 
     for _, item
         in ipairs(items)
     do
         local result =
             WGRMailEvaluateItem(
-                item.itemLink
+                item.itemLink,
+                evaluationCache
             )
 
         local destination =
@@ -1877,25 +2046,39 @@ WGRMailScan = function(
             )
 
         if destination then
-            grouped[destination] =
-                grouped[destination]
-                or {
-                    items = {},
-                }
-
-            table.insert(
-                grouped[
+            local transport =
+                WGRGetGearTransportPolicy
+                and WGRGetGearTransportPolicy(
+                    item.binding,
                     destination
-                ].items,
-                {
-                    bagID =
-                        item.bagID,
-                    slotID =
-                        item.slotID,
-                    itemLink =
-                        item.itemLink,
-                }
-            )
+                )
+                or WGR_TRANSPORT_MAIL_OR_WBK
+
+            if transport == WGR_TRANSPORT_WBK_ONLY then
+                bagWarbandOnlyCount = bagWarbandOnlyCount + 1
+            else
+                grouped[destination] =
+                    grouped[destination]
+                    or {
+                        items = {},
+                    }
+
+                table.insert(
+                    grouped[
+                        destination
+                    ].items,
+                    {
+                        bagID =
+                            item.bagID,
+                        slotID =
+                            item.slotID,
+                        itemLink =
+                            item.itemLink,
+                        binding =
+                            item.binding,
+                    }
+                )
+            end
         end
     end
 
@@ -1960,19 +2143,26 @@ WGRMailScan = function(
     end
 
     if WGRUpdateGearTodoSnapshot then
-        local personalBankOutgoing =
-            WGRMailCountPersonalBankOutgoing()
+        local personalBankOutgoing,
+              personalBankWarbandOnly =
+            WGRMailCountPersonalBankOutgoing(evaluationCache)
 
         WGRUpdateGearTodoSnapshot(
             UnitName("player"),
             totalOutgoing,
             nil,
             false,
-            personalBankOutgoing
+            personalBankOutgoing,
+            bagWarbandOnlyCount,
+            personalBankWarbandOnly
         )
     end
 
     WGRMailUpdateRows()
+
+    if WGREndRoutingEvaluationCache then
+        WGREndRoutingEvaluationCache()
+    end
 
     if callback then
         callback()
@@ -2000,20 +2190,17 @@ WGRMailRefreshCurrentTodoSnapshot =
         if not force
             and not WGRMailTodoSnapshotDirty
         then
-            if WGRRefreshTodoPage then
-                WGRRefreshTodoPage()
-            end
-
+            -- v0.73at: a clean snapshot already has fully rendered To Do rows.
+            -- Reopening the default To Do page must be a true no-op; rebuilding
+            -- the list here caused a small frame hitch on every WBGR open, and
+            -- was especially visible while a large Personal Bank was open.
             return true
         end
 
-        WGRMailScan(
-            function()
-                if WGRRefreshTodoPage then
-                    WGRRefreshTodoPage()
-                end
-            end
-        )
+        -- WGRMailScan updates the authoritative gear snapshot through
+        -- WGRUpdateGearTodoSnapshot(), which already rebuilds To Do exactly
+        -- once. Do not add a second callback rebuild after the scan.
+        WGRMailScan()
 
         return true
     end
@@ -2068,13 +2255,19 @@ local function WGRMailFindFor(
                 item.slotID
             )
 
-        if currentLink
-            == item.itemLink
-            and IsTransferableContainerItem(
+        local currentBinding =
+            currentLink
+            and WGRGetTransferableContainerItemBinding
+            and WGRGetTransferableContainerItemBinding(
                 item.bagID,
                 item.slotID,
                 currentLink
             )
+            or nil
+
+        if currentLink
+            == item.itemLink
+            and currentBinding
             and not (WGRStorageCleanupIsDisposeCopy and
                 WGRStorageCleanupIsDisposeCopy(item.bagID,item.slotID,currentLink))
         then
@@ -2089,7 +2282,17 @@ local function WGRMailFindFor(
                     result
                 )
 
+            local transport =
+                destination
+                and WGRGetGearTransportPolicy
+                and WGRGetGearTransportPolicy(
+                    currentBinding,
+                    destination
+                )
+                or WGR_TRANSPORT_MAIL_OR_WBK
+
             if destination
+                and transport ~= WGR_TRANSPORT_WBK_ONLY
                 and string.lower(
                     destination
                 ) == string.lower(
@@ -2105,6 +2308,8 @@ local function WGRMailFindFor(
                             item.slotID,
                         itemLink =
                             currentLink,
+                        binding =
+                            currentBinding,
                     }
                 )
             end
@@ -2211,6 +2416,19 @@ end
 
 local function WGRMailPrepareDestinationInternal(destName,fromAll)
     if not WGRMail.mailboxOpen then return end
+
+    local destinationDisplayName =
+        WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(destName)
+        or destName
+    local destinationCanonicalName =
+        WGRDataGetCanonicalCharacterIdentity
+        and WGRDataGetCanonicalCharacterIdentity(destName)
+        or destName
+    local destinationAddress =
+        WGRDataGetCharacterAddress
+        and WGRDataGetCharacterAddress(destName)
+        or destName
     if not WGRMailDraftClear() then
         if WGRMail.ownsDraft then
             local destinationToPrepare =
@@ -2218,7 +2436,7 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
 
             WGRMailStatus(
                 "Switching to "
-                    .. destinationToPrepare
+                    .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(destinationToPrepare) or destinationToPrepare)
                     .. "..."
             )
 
@@ -2246,7 +2464,7 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
 
                             WGRMailStatus(
                                 "Preparing "
-                                    .. destinationToPrepare
+                                    .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(destinationToPrepare) or destinationToPrepare)
                                     .. "..."
                             )
 
@@ -2281,7 +2499,7 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
 
     WGRMailStatus(
         "Validating gear for "
-            .. destName
+            .. tostring(destinationDisplayName)
             .. "..."
     )
 
@@ -2302,7 +2520,7 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
             return
         end
         if #items==0 then
-            WGRMailStatus("No qualifying gear remains for "..destName..".")
+            WGRMailStatus("No qualifying gear remains for "..tostring(destinationDisplayName)..".")
             WGRMailScan(function()
                 if WGRMail.prepareAll then C_Timer.After(.2,WGRMailPrepareNext) end
             end)
@@ -2311,7 +2529,7 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
 
         local usingBlizzardSendUI = WGRMailUsingBlizzardSendUI()
         if usingBlizzardSendUI then
-            SendMailNameEditBox:SetText(destName)
+            SendMailNameEditBox:SetText(destinationAddress)
             SendMailSubjectEditBox:SetText("Alt Gear")
         end
         local attached=0
@@ -2332,13 +2550,14 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
                 SendMailNameEditBox:SetText("")
                 SendMailSubjectEditBox:SetText("")
             end
-            WGRMailStatus("No items could be attached for "..destName..".",1,.45,.25)
+            WGRMailStatus("No items could be attached for "..tostring(destinationDisplayName)..".",1,.45,.25)
             if fromAll then WGRMailStop("Prepare All stopped: attachment failed.") end
             return
         end
 
         WGRMail.waitingForSend=true
-        WGRMail.preparedRecipient=destName
+        WGRMail.preparedRecipient=destinationAddress
+        WGRMail.preparedRecipientDisplay=destinationCanonicalName
         WGRMail.preparedSubject="Alt Gear"
         WGRMail.preparedCount=attached
         WGRMail.ownsDraft=true
@@ -2346,13 +2565,13 @@ local function WGRMailPrepareDestinationInternal(destName,fromAll)
         if usingBlizzardSendUI then
             WGRMailStatus(
                 string.format("Prepared %d item%s for %s. Review, then press Send.",
-                    attached,attached==1 and "" or "s",destName),
+                    attached,attached==1 and "" or "s",destinationDisplayName),
                 1,.35,.82
             )
         else
             WGRMailStatus(
                 string.format("Prepared %d item%s for %s. Review if desired, then use Send Prepared.",
-                    attached,attached==1 and "" or "s",destName),
+                    attached,attached==1 and "" or "s",destinationDisplayName),
                 1,.35,.82
             )
         end
@@ -2378,11 +2597,30 @@ function WGRMailPrepareDisposalDraft(recipient,binding)
     if binding~='WARBAND' and binding~='BOE' then
         return false,'Choose a Warbound or BoE disposal group' end
     recipient=recipient and strtrim(tostring(recipient)) or ''
-    local target=WGRMailNormalizeCharacterName(recipient)
-    local myself=WGRMailNormalizeCharacterName(UnitName and UnitName('player'))
+    local recipientDisplayName =
+        WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(recipient)
+        or recipient
+    local recipientAddress =
+        WGRDataGetCharacterAddress
+        and WGRDataGetCharacterAddress(recipient)
+        or recipient
+    -- v0.73ba: cross-realm DISPOSE mail uses the same canonical identity
+    -- boundary as normal mail. Same-name characters on another realm must not
+    -- be mistaken for the current character merely because their short names
+    -- match.
+    local target=WGRDataGetCanonicalCharacterIdentity and
+        WGRDataGetCanonicalCharacterIdentity(recipient) or recipient
     if not target or target=='CURRENT' or
-        (myself and string.lower(target)==string.lower(myself)) then
+        (WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(target)) then
         return false,'Select a different disposal recipient in Storage Cleanup' end
+    -- v0.73bj: DISPOSE mail shares the normal gear transport boundary.
+    -- Off-realm BoE can move through the Warband Bank, but Blizzard does not
+    -- allow it to be mailed cross-realm. Enforce this again at preparation.
+    if WGRGetGearTransportPolicy and
+        WGRGetGearTransportPolicy(binding,target)==WGR_TRANSPORT_WBK_ONLY then
+        return false,'This BoE DISPOSE item must use the Warband Bank for an off-realm recipient'
+    end
     if WGRMail.waitingForSend or WGRMail.prepareAll or not WGRMailDraftClear() then
         return false,'Finish or clear the current outgoing mail draft first' end
     if not (WGROpenSendMailTab and WGRStorageCleanupDisposalMailCandidates) then
@@ -2403,7 +2641,7 @@ function WGRMailPrepareDisposalDraft(recipient,binding)
         end
         local attached,entries=0,{}
         if usingBlizzardSendUI then
-            SendMailNameEditBox:SetText(recipient)
+            SendMailNameEditBox:SetText(recipientAddress)
             SendMailSubjectEditBox:SetText('WBGR Disposal')
         end
         for _,item in ipairs(candidates) do
@@ -2412,7 +2650,9 @@ function WGRMailPrepareDisposalDraft(recipient,binding)
             if link==item.itemLink and
                 WGRStorageCleanupGetPhysicalCopyGUID(item.bagID,item.slotID,link)==item.guid and
                 WGRStorageCleanupIsDisposeCopy(item.bagID,item.slotID,link) and
-                IsTransferableContainerItem(item.bagID,item.slotID,link) then
+                IsTransferableContainerItem(item.bagID,item.slotID,link) and
+                (not WGRGetGearTransportPolicy or
+                    WGRGetGearTransportPolicy(item.binding or binding,target)~=WGR_TRANSPORT_WBK_ONLY) then
                 C_Container.PickupContainerItem(item.bagID,item.slotID)
                 ClickSendMailItemButton(attached+1)
                 local attachedLink=GetSendMailItemLink and GetSendMailItemLink(attached+1)
@@ -2436,19 +2676,20 @@ function WGRMailPrepareDisposalDraft(recipient,binding)
             WGRMailStatus('No disposal copies could be attached.',1,.7,.2)
             return
         end
-        WGRMail.preparedDisposalDraft={recipient=recipient,entries=entries}
+        WGRMail.preparedDisposalDraft={recipient=target,recipientAddress=recipientAddress,entries=entries}
         WGRMail.pendingDisposalSendValid=false
         WGRMail.waitingForSend=true
-        WGRMail.preparedRecipient=recipient
+        WGRMail.preparedRecipient=recipientAddress
+        WGRMail.preparedRecipientDisplay=target
         WGRMail.preparedSubject='WBGR Disposal'
         WGRMail.preparedCount=attached
         WGRMail.ownsDraft=true
         WGRMailStorePreparedAttachmentSnapshot()
         local message
         if usingBlizzardSendUI then
-            message=string.format('Prepared %d DISPOSE item(s) for %s. Review and press Send; nothing sent automatically.',attached,recipient)
+            message=string.format('Prepared %d DISPOSE item(s) for %s. Review and press Send; nothing sent automatically.',attached,recipientDisplayName)
         else
-            message=string.format('Prepared %d DISPOSE item(s) for %s. Review if desired, then use Send Prepared; nothing sent automatically.',attached,recipient)
+            message=string.format('Prepared %d DISPOSE item(s) for %s. Review if desired, then use Send Prepared; nothing sent automatically.',attached,recipientDisplayName)
         end
         WGRMailStatus(message,1,.55,.8)
         if WGRMailRefreshPreparedSendButton then
@@ -2463,10 +2704,14 @@ end
 local function WGRMailPreparedDisposalMatchesActual(recipient)
     local prepared=WGRMail.preparedDisposalDraft
     if not prepared or not recipient then return false end
-    local actual=WGRMailNormalizeCharacterName(recipient)
-    local expected=WGRMailNormalizeCharacterName(prepared.recipient)
-    if not actual or not expected or string.lower(actual)~=string.lower(expected) then
-        return false end
+    local sameRecipient
+    do
+        local actual=recipient and string.lower(strtrim(tostring(recipient)))
+        local expected=prepared.recipientAddress and
+            string.lower(strtrim(tostring(prepared.recipientAddress)))
+        sameRecipient=actual and expected and actual==expected
+    end
+    if not sameRecipient then return false end
     local counts={}
     for _,entry in ipairs(prepared.entries or {}) do
         counts[entry.itemLink]=(counts[entry.itemLink] or 0)+1
@@ -2499,7 +2744,7 @@ WGRMailPrepareDestination=function(
         function()
             WGRMailStatus(
                 "Validating gear for "
-                    .. destName
+                    .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(destName) or destName)
                     .. "..."
             )
 
@@ -2513,7 +2758,7 @@ WGRMailPrepareDestination=function(
             if not ok then
                 WGRMailStatus(
                     "Could not prepare "
-                        .. destName
+                        .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(destName) or destName)
                         .. ". See chat for WBGR error.",
                     1.00, 0.30, 0.30
                 )
@@ -2777,7 +3022,7 @@ local function WGRMailSendPreparedCustomDraft()
         WGRMail.frame.sendPreparedButton:SetText("Sending...")
     end
 
-    WGRMailStatus("Sending prepared mail to "..tostring(recipient).."...")
+    WGRMailStatus("Sending prepared mail to "..tostring(WGRMail.preparedRecipientDisplay or recipient).."...")
 
     local ok, err = pcall(
         SendMail,
@@ -3318,7 +3563,7 @@ WGRMailRefreshPreparedDraftPanel = function()
     frame.preparedPanel:Show()
 
     frame.preparedRecipientText:SetText(
-        "To: " .. tostring(WGRMail.preparedRecipient or "")
+        "To: " .. tostring(WGRMail.preparedRecipientDisplay or WGRMail.preparedRecipient or "")
     )
     frame.preparedSubjectText:SetText(
         "Subject: " .. tostring(WGRMail.preparedSubject or "")
@@ -3539,7 +3784,9 @@ WGRMailRetrieveTrackedForCurrent =
         end
 
         local currentName =
-            UnitName("player")
+            WGRDataGetCurrentCharacterCanonicalIdentity
+            and WGRDataGetCurrentCharacterCanonicalIdentity()
+            or UnitName("player")
 
         if not currentName then
             return
@@ -3556,10 +3803,10 @@ WGRMailRetrieveTrackedForCurrent =
             in ipairs(tracked)
         do
             if entry.name
-                and string.lower(
-                    entry.name
-                ) == string.lower(
-                    currentName
+                and (
+                    WGRDataCharactersEqual
+                    and WGRDataCharactersEqual(entry.name, currentName)
+                    or string.lower(tostring(entry.name)) == string.lower(tostring(currentName))
                 )
             then
                 hasTracked = true
@@ -3575,14 +3822,14 @@ WGRMailRetrieveTrackedForCurrent =
         local gearTracking =
             WGRMailGearTrackingTable()
 
-        local currentGearEntry =
-            currentTracked
-            and gearTracking[
-                string.lower(
-                    currentTracked
-                )
-            ]
-            or nil
+        local currentGearEntry = nil
+        if currentTracked then
+            if WGRDataGetCharacterMapValue then
+                currentGearEntry = select(1, WGRDataGetCharacterMapValue(gearTracking, currentTracked, true))
+            else
+                currentGearEntry = gearTracking[string.lower(tostring(currentTracked))]
+            end
+        end
 
         -- Prefer the item-aware MAIL ledger whenever it is available. Manual
         -- sends through Blizzard or replacement mailbox UIs do not necessarily
@@ -3601,12 +3848,10 @@ WGRMailRetrieveTrackedForCurrent =
                 )
             do
                 local senderKey =
-                    string.lower(
-                        WGRMailNormalizeCharacterName(
-                            item.sender
-                        )
-                        or ""
-                    )
+                    WGRMailCanonicalSenderKey(
+                        item.sender,
+                        currentTracked
+                    ) or ""
 
                 local itemID =
                     tonumber(
@@ -3681,12 +3926,10 @@ WGRMailRetrieveTrackedForCurrent =
             end
 
             local senderKey =
-                string.lower(
-                    WGRMailNormalizeCharacterName(
-                        sender
-                    )
-                    or ""
-                )
+                WGRMailCanonicalSenderKey(
+                    sender,
+                    currentTracked
+                ) or ""
 
             local itemID =
                 WGRMailItemID(
@@ -4370,6 +4613,13 @@ local function WGRMailSaveMailboxButtonPosition(button)
     }
 end
 
+-- Public read-only UI helper for other WBGR surfaces that need to know
+-- whether a prepared draft is visible in Blizzard's native Send Mail UI.
+WGRMailIsUsingBlizzardSendUI =
+    function()
+        return WGRMailUsingBlizzardSendUI()
+    end
+
 local function WGRMailUsingBlizzardMailboxButtonAnchor()
     return WGRMailUsingBlizzardSendUI()
 end
@@ -4953,6 +5203,28 @@ WGRMailEvents:SetScript("OnEvent",function(_,event,...)
             WGRRefreshTodoPage()
         end
 
+        -- Some replacement mailbox UIs (notably TSM) keep the authoritative
+        -- MailInfo interaction active without presenting Blizzard's normal
+        -- Send Mail UI. In AUTO mode, surface Mail Router after the custom UI
+        -- has had a moment to settle. Blizzard's native mailbox keeps using
+        -- the existing MAIL_SHOW/initial-scan path.
+        if C_Timer then
+            C_Timer.After(
+                0.75,
+                function()
+                    if WGRMail
+                        and WGRMail.mailboxOpen
+                        and WGRMailShouldOpenAutomatically()
+                        and not WGRMailUsingBlizzardSendUI()
+                        and (not WGRMail.frame or not WGRMail.frame:IsShown())
+                        and WGRMailOpenRouterManual
+                    then
+                        WGRMailOpenRouterManual()
+                    end
+                end
+            )
+        end
+
     elseif event=="PLAYER_INTERACTION_MANAGER_FRAME_HIDE" then
         if not WGRMailIsMailInteractionType(eventArg1) then
             return
@@ -5244,19 +5516,26 @@ WGRMailEvents:SetScript("OnEvent",function(_,event,...)
         -- outgoing draft while WGR owns it, so manual attachment removals
         -- are reflected in the activity log.
 
+        local disposalRecipientMatches=false
+        if sentRecipient and WGRMail.preparedDisposalDraft then
+            local actual=string.lower(strtrim(tostring(sentRecipient)))
+            local expected=WGRMail.preparedDisposalDraft.recipientAddress and
+                string.lower(strtrim(tostring(WGRMail.preparedDisposalDraft.recipientAddress)))
+            disposalRecipientMatches=expected and actual==expected
+        end
         local isDisposalSend=sentRecipient and WGRMail.pendingDisposalSendValid and
-            WGRMail.preparedDisposalDraft and
-            WGRMailNormalizeCharacterName(sentRecipient) and
-            string.lower(WGRMailNormalizeCharacterName(sentRecipient))==
-            string.lower(WGRMailNormalizeCharacterName(WGRMail.preparedDisposalDraft.recipient) or '')
+            WGRMail.preparedDisposalDraft and disposalRecipientMatches
         if isDisposalSend and WGRDisposalMailQueueConfirmedSend then
             local verified,pending,queued=WGRDisposalMailQueueConfirmedSend(
-                WGRMail.preparedDisposalDraft.entries,sentRecipient,UnitName('player'))
+                WGRMail.preparedDisposalDraft.entries,WGRMail.preparedDisposalDraft.recipient,
+                (WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity()) or UnitName('player'))
             if not queued then
                 print('|cffffaa00WBGR:|r Disposal mail sent, but physical mark authorization changed. No unverified retrieval task created.')
             elseif pending>0 then
-                print('|cffffaa00WBGR:|r DISPOSE mail successfully sent; '..
-                    tostring(pending)..' copy/copies awaiting Bag GUID departure verification. WBGR will retry; do not collect the mail yet.')
+                -- Normal WoW bag-state propagation can lag MAIL_SEND_SUCCESS.
+                -- Reconciliation already retries safely in the background; do
+                -- not spam chat for this expected transient state. Only actual
+                -- verification failure paths should surface a warning.
             end
         end
         -- A deliberate disposal send to its configured recipient is NOT a
@@ -5325,7 +5604,7 @@ WGRMailEvents:SetScript("OnEvent",function(_,event,...)
                             or "s"
                         )
                         .. " to "
-                        .. tostring(trackedRecipient)
+                        .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(trackedRecipient) or trackedRecipient)
                         .. ".",
                         "MAIL_SENT"
                     )
@@ -5352,6 +5631,7 @@ WGRMailEvents:SetScript("OnEvent",function(_,event,...)
 
         WGRMail.waitingForSend=false
         WGRMail.preparedRecipient=nil
+    WGRMail.preparedRecipientDisplay=nil
         WGRMail.preparedSubject=nil
         WGRMail.preparedCount=0
         WGRMail.preparedAttachmentLinks=nil

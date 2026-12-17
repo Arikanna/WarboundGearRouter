@@ -2,7 +2,7 @@
 -- user enables Return to the Last Page Viewed. Never shown unsolicited.
 -- Separate presentation-only module; no changes to routing logic.
 
-function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, openInterfaceSettings)
+function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, openInterfaceSettings, openRoster)
     local panel = CreateFrame("Frame", nil, aboutPage)
     panel:SetPoint("TOPLEFT", aboutDescription, "BOTTOMLEFT", 0, -58)
     panel:SetPoint("BOTTOMRIGHT", aboutPage, "BOTTOMRIGHT", -20, 14)
@@ -19,60 +19,85 @@ function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, ope
     end)
 
     local y = -4
-    local function AddText(text, height, style, color)
+
+    -- Match the tighter visual rhythm used by About > Help & FAQ.  Text blocks
+    -- measure their real wrapped height instead of reserving fixed-height boxes,
+    -- which avoids invisible whitespace when copy wraps to fewer lines.
+    local function AddMeasuredText(text, style, color, minHeight)
         local line = content:CreateFontString(nil, "OVERLAY", style or "GameFontHighlight")
         line:SetPoint("TOPLEFT", content, "TOPLEFT", 4, y)
         line:SetPoint("RIGHT", content, "RIGHT", -10, 0)
         line:SetJustifyH("LEFT")
         line:SetJustifyV("TOP")
-        line:SetHeight(height)
+        line:SetWordWrap(true)
+        line:SetNonSpaceWrap(false)
         line:SetText(text)
         if color then line:SetTextColor(unpack(color)) end
-        y = y - height - 7
-        return line
+
+        local height = math.max(
+            minHeight or 18,
+            math.ceil(line:GetStringHeight() or 0)
+        )
+        line:SetHeight(height)
+        y = y - height
+        return line, height
     end
-    local function Section(title, body, height)
-        AddText(title, 25, "GameFontNormalLarge")
-        AddText(body, height, "GameFontHighlight")
+
+    local function AddSection(title, body)
+        AddMeasuredText(title, "GameFontNormalLarge", nil, 18)
+        y = y - 7
+        AddMeasuredText(body, "GameFontHighlight", nil, 18)
     end
+
+    local function FinishSection()
+        y = y - 20
+    end
+
     local function NavButton(label, action)
+        y = y - 8
         local button = CreateFrame("Button", nil, content, "UIPanelButtonTemplate")
         button:SetSize(188, 23)
         button:SetPoint("TOPLEFT", content, "TOPLEFT", 4, y)
         button:SetText(label)
         button:SetScript("OnClick", action)
-        y = y - 48 -- Clear spacing between navigation buttons and the next section.
+        y = y - 23 - 16
     end
-    AddText("What's New in Warbound Gear Router", 29, "GameFontNormalLarge")
-    AddText("Explore recent major features and important changes.", 21, "GameFontHighlightSmall")
 
-    Section("1. Storage Cleanup  |cffffa64d(BETA)|r",
-        "Find excess gear saved for future use. Enable Storage Cleanup on its page, click Scan Inventory, review CLEAN UP and NEEDS ATTENTION, then mark unwanted items DISPOSE individually or with Mark All. " ..
-        "It's optional and OFF by default. WBGR never automatically sells or destroys your items.", 43)
-    NavButton("Open Storage Cleanup", function() openGearFinder("CLEANUP") end)
+    AddMeasuredText("What's New in Warbound Gear Router", "GameFontNormalLarge", nil, 18)
+    y = y - 7
+    AddMeasuredText("Explore recent major features and important changes.", "GameFontHighlightSmall", nil, 14)
+    y = y - 20
 
-    Section("2. Manual KEEP & DISPOSE",
-        "Take control of individual items: KEEP protects a copy; DISPOSE overrides normal routing and marks it for selling or disposal. " ..
-        "Overrides follow marked items across characters and storage locations. Use /wbgr keep, dispose, unkeep, or undispose; removing an override returns the copy to AUTO routing.", 43)
-    NavButton("View Useful Commands", function()
-        if aboutPage.ShowSubtab then aboutPage.ShowSubtab("COMMANDS") end
+    AddSection("1. Cross-Realm Routing",
+        "WBGR can now route gear between characters on different realms. Warbound gear can be mailed cross-realm. Regular Bind-on-Equip (BoE) gear cannot, so WBGR directs off-realm BoE gear to the Warband Bank. " ..
+        "Realm labels only appear for characters on another realm.")
+    NavButton("Open Roster", function()
+        if openRoster then openRoster() end
     end)
 
-    Section("3. Improved Mail Router & Mailbox Compatibility",
+    AddSection("2. Standalone — Altoholic/DataStore No Longer Required",
+        "New users: install WBGR and it will learn your characters as you log in. If you already use Altoholic/DataStore, WBGR can also import available saved character data automatically.\n\n" ..
+        "Existing users upgrading: update WBGR while Altoholic/DataStore are still installed, then log in at least once so WBGR can migrate the available character information. After that, Altoholic/DataStore are optional — keep them if you use them, or disable/remove them if you do not.")
+    FinishSection()
+
+    AddSection("3. Bonus Indicators in Recommendations",
+        "A gold star highlights gear with an extra useful bonus compared with similar items at the same item level. The default bonus preference order is Socket > Leech > Speed > Avoidance > Indestructible.")
+    FinishSection()
+
+    AddSection("4. Storage Cleanup  |cffffa64d(BETA)|r",
+        "Storage Cleanup helps you review gear and decide if it's still needed. Items marked for CLEAN UP are not needed for alts and can be disposed of (AH, disenchant, sell, etc).")
+    NavButton("Open Storage Cleanup", function() openGearFinder("CLEANUP") end)
+
+    AddSection("5. Improved Mail Router & Mailbox Compatibility",
         "Improved compatibility with Blizzard's mailbox, TradeSkillMaster (TSM), and Goblin Mailbox. " ..
-        "If a replacement mailbox addon prevents WBGR from sending through its interface, WBGR offers an alternative sending interface when you open a mailbox, without requiring you to disable your preferred addon.", 54)
+        "If a replacement mailbox addon prevents WBGR from sending through its interface, WBGR offers an alternative sending interface when you open a mailbox, without requiring you to disable your preferred addon.")
+    FinishSection()
 
-    Section("4. More Ways to Access WBGR",
-        "Open WBGR from WoW's AddOn Compartment near the minimap, a LibDataBroker display addon such as Bazooka, or the standalone minimap button.", 36)
+    AddSection("6. More Ways to Access WBGR",
+        "Open WBGR from WoW's AddOn Compartment near the minimap, a LibDataBroker display addon such as Bazooka, or the standalone minimap button.")
+    FinishSection()
 
-    Section("5. Check Surplus Now Uses Storage Cleanup",
-        "Check Surplus from the To Do tab now opens Storage Cleanup so you can review the item using the same KEEP, CLEAN UP, and NEEDS ATTENTION system before deciding what to do with it. " ..
-        "Check Surplus no longer makes a separate surplus/disposal decision on its own.", 50)
-
-    Section("6. Smarter Gear Recommendations",
-        "Improved duplicate handling, holder assignments, weapon configurations, and inventory movement make gear routing more reliable.", 35)
-
-    -- Separate the six highlights from the feedback/contact section.
+    -- Separate the curated highlights from the feedback/contact section.
     y = y - 5
     local divider = content:CreateTexture(nil, "ARTWORK")
     divider:SetColorTexture(0.45, 0.45, 0.45, 0.65)
@@ -82,10 +107,12 @@ function WGRCreateWhatsNewPanel(aboutPage, aboutDescription, openGearFinder, ope
     y = y - 22
 
     -- Support is opt-in only: no popup, chat announcement, or automatic browser action.
-    Section("Feedback, Bug Reports & Feature Requests",
+    AddSection("Feedback, Bug Reports & Feature Requests",
         "Found a bug, have an idea for a new feature, or need compatibility with another addon? " ..
-        "Please leave a comment on WBGR's CurseForge page. Feedback is especially helpful while Storage Cleanup is in Beta.", 45)
-    AddText("CurseForge page (click the address to select and copy):", 19, "GameFontHighlightSmall")
+        "Please leave a comment on WBGR's CurseForge page.")
+    y = y - 8
+    AddMeasuredText("CurseForge page (click the address to select and copy):", "GameFontHighlightSmall", nil, 14)
+    y = y - 5
     local curseForgeAddress = CreateFrame("EditBox", nil, content, "InputBoxTemplate")
     curseForgeAddress:SetSize(440, 22)
     curseForgeAddress:SetPoint("TOPLEFT", content, "TOPLEFT", 10, y)

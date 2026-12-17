@@ -460,6 +460,41 @@ local function WGRStorageCleanupManualOwnerForSource(source,currentName)
     return currentName
 end
 
+local function WGRStorageCleanupCurrentIdentity()
+    return (WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity())
+        or ((UnitName and UnitName('player')) or nil)
+end
+
+local function WGRStorageCleanupRecordIdentity(record)
+    if type(record)~='table' then return nil end
+    local stored=(WGRDataGetStoredCharacterIdentity
+        and WGRDataGetStoredCharacterIdentity(record))
+        or record.identity
+        or record.name
+    if not stored or stored=='' then return stored end
+
+    -- v0.73dj: early canonical/cross-realm snapshots could persist the realm
+    -- in Blizzard's compact operational form (for example ScarletCrusade).
+    -- Resolve that representation against the authoritative native account
+    -- roster before Cleanup decides an offline holder is unknown. This is a
+    -- read-time repair only; ambiguous names still fail closed.
+    if WGRDataResolveMailboxCharacterIdentity then
+        local resolved=WGRDataResolveMailboxCharacterIdentity(stored)
+        if resolved and resolved~='' then return resolved end
+    end
+    if WGRDataCanonicalizeRoutingIdentity then
+        local canonical=WGRDataCanonicalizeRoutingIdentity(stored)
+        if canonical and canonical~='' then return canonical end
+    end
+    return stored
+end
+
+local function WGRStorageCleanupSameCharacter(a,b)
+    if WGRDataCharactersEqual then return WGRDataCharactersEqual(a,b) end
+    return a~=nil and b~=nil and tostring(a):lower()==tostring(b):lower()
+end
+
 local function WGRStorageCleanupLegacyExactPBKConflict(mark,bagID,slotID,link)
     -- v0.72bf briefly wrote some WBK marks as owner/PBK because it inferred
     -- bank type from bagID. Before repairing such a record, make sure the old
@@ -468,8 +503,8 @@ local function WGRStorageCleanupLegacyExactPBKConflict(mark,bagID,slotID,link)
     if type(mark)~='table' or not mark.owner or mark.owner=='Shared Warbank' then return false end
     local saved=WarboundGearRouterDB and WarboundGearRouterDB.storageCleanupInventory
     for _,char in pairs(type(saved)=='table' and saved.characters or {}) do
-        if type(char)=='table' and type(char.name)=='string' and
-            tostring(char.name):lower()==tostring(mark.owner):lower() then
+        if type(char)=='table' and WGRStorageCleanupSameCharacter(
+            WGRStorageCleanupRecordIdentity(char), mark.owner) then
             local pbk=char.sections and char.sections.PBK
             for _,entry in ipairs(type(pbk)=='table' and pbk.items or {}) do
                 if tonumber(entry.bagID)==tonumber(bagID) and
@@ -483,8 +518,8 @@ local function WGRStorageCleanupLegacyExactPBKConflict(mark,bagID,slotID,link)
 end
 
 -- v0.72bm: Item hyperlink fields linkLevel and specializationID belong to the
--- viewing character, not the physical gear. Live evidence: a saved WBK item
--- was rendered 90:253 on Arikannah and 81:265 on Blissandra. Normalize ONLY
+-- viewing character, not the physical gear. Live evidence showed the same saved
+-- WBK item rendered with different viewer level/spec fields. Normalize ONLY
 -- these two fields for exact source + bank-tab + slot reconciliation. Every
 -- physical attribute (itemID, enchant/gems, bonus IDs, modifiers) stays exact.
 -- Never use normalized payload alone to find a different slot/copy.
@@ -517,7 +552,7 @@ local function WGRStorageCleanupRebindSessionManualOverride(guid,link,bagID,slot
     if not source then return nil end
     local marks=WGRStorageCleanupMarkTable()
     if marks[guid] then return marks[guid] end
-    local currentName=(UnitName and UnitName('player')) or nil
+    local currentName=WGRStorageCleanupCurrentIdentity()
     local candidateGUID,candidate
     for savedGUID,mark in pairs(marks) do
         if tostring(savedGUID)~=tostring(guid) and WGRStorageCleanupPersistentManualRecord(mark)
@@ -537,7 +572,7 @@ local function WGRStorageCleanupRebindSessionManualOverride(guid,link,bagID,slot
             end
             local ownerOK=source=='WARBAND_BANK' or
                 (currentName and mark.owner and
-                 tostring(mark.owner):lower()==tostring(currentName):lower())
+                 WGRStorageCleanupSameCharacter(mark.owner,currentName))
             if sourceOK and ownerOK then
                 if candidate then return nil end -- more than one plausible saved copy
                 candidateGUID=tostring(savedGUID)
@@ -583,7 +618,7 @@ function WGRStorageCleanupGetCopyMark(bagID,slotID,expectedLink,sourceHint)
         mark.markedBy=mark.markedBy or mark.owner
         mark.lastSource=authoritativeSource
         mark.owner=WGRStorageCleanupManualOwnerForSource(authoritativeSource,
-            (UnitName and UnitName('player')) or nil) or mark.owner
+            WGRStorageCleanupCurrentIdentity()) or mark.owner
         mark.identitySourceVersion=1
     end
     if not mark then
@@ -625,7 +660,7 @@ function WGRStorageCleanupIsDisposeCopy(bagID,slotID,expectedLink,sourceHint)
     if mark and (mark.reason=='RECEIVED_DISPOSAL_MAIL' or
         mark.reason=='RETURNED_DISPOSAL_MAIL' or
         mark.reason=='MANUAL_DISPOSAL_MAIL_RECOVERY') and
-        WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player')) then
+        WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRStorageCleanupCurrentIdentity()) then
         return true
     end
     -- Explicit manual DISPOSE is the player's decision, including when
@@ -648,8 +683,16 @@ function WGRStorageCleanupSetCopyMark(bagID,slotID,mode,reason,suppressRefresh,v
         return false,'Storage Cleanup is OFF'
     end
     if WGRRoutingIsPaused and WGRRoutingIsPaused() then return false,'WBGR routing is paused' end
-    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player')) then
-        return false,'Removed characters cannot assign WBGR disposal statuses'
+    -- Removed characters are terminal LOCAL destinations, not account-wide
+    -- blind spots. They may still mark exact shared-WBK copies while deciding
+    -- what to pull for sale/disenchant, but their own Bags/PBK remain outside
+    -- WBGR and cannot receive new KEEP/DISPOSE state.
+    local proof=type(verifiedProof)=='table' and verifiedProof or nil
+    sourceHint=(proof and proof.source) or sourceHint
+    local source=WGRStorageCleanupBagSource(bagID,sourceHint)
+    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRStorageCleanupCurrentIdentity())
+        and source~='WARBAND_BANK' then
+        return false,'Removed characters can only mark shared Warband Bank copies'
     end
     -- v0.72be: Mark All already completed a routing/account proof during the
     -- explicit Cleanup scan. On a newly logged-in character the ordinary item
@@ -659,9 +702,6 @@ function WGRStorageCleanupSetCopyMark(bagID,slotID,mode,reason,suppressRefresh,v
     -- live slot still contains the exact expected link + physical GUID. Normal
     -- manual KEEP/DISPOSE callers do not supply this proof and retain the old
     -- live-recommendation requirement.
-    local proof=type(verifiedProof)=='table' and verifiedProof or nil
-    sourceHint=(proof and proof.source) or sourceHint
-    local source=WGRStorageCleanupBagSource(bagID,sourceHint)
     local expectedLink=proof and proof.link or nil
     local guid,link,errorText=WGRStorageCleanupCurrentCopy(bagID,slotID,expectedLink)
     if not guid then return false,errorText end
@@ -700,7 +740,7 @@ function WGRStorageCleanupSetCopyMark(bagID,slotID,mode,reason,suppressRefresh,v
         local group=WGRStorageCleanupApprovalGroup(link)
         -- A mark without a known equipment group has no trustworthy proof.
         if auto and not group then return false,'Item equipment group unavailable' end
-        local currentName=(UnitName and UnitName('player')) or nil
+        local currentName=WGRStorageCleanupCurrentIdentity()
         marks[guid]={mode=mode,link=link,
             owner=WGRStorageCleanupManualOwnerForSource(source,currentName) or currentName,
             markedBy=currentName,
@@ -1004,7 +1044,48 @@ function WGRStorageCleanupDiagnoseManualWBK()
     end
 end
 
+-- v0.73dn: A confirmed disposal-mail receipt proves that the sender-side
+-- physical GUID is retired. Older cross-realm/manual-DISPOSE builds could
+-- leave that exact source GUID behind after also restoring MANUAL DISPOSE on
+-- the verified received GUID. Retire ONLY those source aliases proved by the
+-- durable disposal-mail ledger; never infer lineage from item link alone.
+function WGRStorageCleanupPruneConfirmedDisposalMailSourceAliases()
+    local db=WarboundGearRouterDB
+    local marks=db and db.storageCleanupDisposalMarks
+    local mail=db and db.storageCleanupDisposalMail
+    if type(marks)~='table' or type(mail)~='table' or type(mail.batches)~='table' then
+        return 0
+    end
+    local removed=0
+    local changed={}
+    for _,batch in ipairs(mail.batches) do
+        for _,item in ipairs(type(batch)=='table' and (batch.items or {}) or {}) do
+            local sourceGUID=type(item)=='table' and item.sourceGUID or nil
+            local receivedGUID=type(item)=='table' and item.receivedGUID or nil
+            if item and item.manualDispose and item.state=='RECEIVED'
+                and type(sourceGUID)=='string' and sourceGUID~=''
+                and type(receivedGUID)=='string' and receivedGUID~=''
+                and sourceGUID~=receivedGUID then
+                local mark=marks[sourceGUID]
+                if WGRStorageCleanupPersistentManualRecord(mark)
+                    and mark.mode=='DISPOSE' and mark.link==item.itemLink then
+                    local group=WGRStorageCleanupApprovalGroup(mark.link)
+                    if group then changed[group]=true end
+                    marks[sourceGUID]=nil
+                    WGRStorageCleanupActiveAutoMarks[sourceGUID]=nil
+                    removed=removed+1
+                end
+            end
+        end
+    end
+    if removed>0 then
+        WGRStorageCleanupInvalidateApprovalGroups(changed,not next(changed))
+    end
+    return removed
+end
+
 function WGRStorageCleanupListManualOverrides()
+    WGRStorageCleanupPruneConfirmedDisposalMailSourceAliases()
     local results={}
     for guid,record in pairs(WGRStorageCleanupMarkTable()) do
         -- This panel is for explicit user overrides, not WBGR workflow state.
@@ -1073,11 +1154,31 @@ function WGRStorageCleanupTransferManualOverrideByGUID(sourceGUID,bagID,slotID,e
     local destinationScope=WGRStorageCleanupBagSource(bagID,destinationSource)
     if not destinationGUID then return false,errorText end
     if link~=source.link then return false,'Destination item link changed' end
+    local removed=WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRStorageCleanupCurrentIdentity())==true
+    local terminalLocal=removed and (destinationScope=='BAGS' or destinationScope=='PERSONAL_BANK')
+    if terminalLocal then
+        -- Crossing WBK -> Removed local storage is the terminal WBGR boundary.
+        -- The exact destination copy was verified above, so retire the source
+        -- override rather than re-keying it onto inventory WBGR intentionally
+        -- no longer manages. This also prevents orphan Manual Overrides.
+        marks[sourceGUID]=nil
+        marks[destinationGUID]=nil
+        WGRStorageCleanupActiveAutoMarks[sourceGUID]=nil
+        WGRStorageCleanupActiveAutoMarks[destinationGUID]=nil
+        if not suppressRefresh then
+            if WGRRefreshCopyOverlay then WGRRefreshCopyOverlay(bagID,slotID) end
+            if RefreshBagnonCleanupOverlays then RefreshBagnonCleanupOverlays() end
+            if WGRScheduleGearFinderRefresh then WGRScheduleGearFinderRefresh(0.1) end
+            if WGRMailRefreshCurrentTodoSnapshot then WGRMailRefreshCurrentTodoSnapshot(true,true)
+            elseif WGRRefreshTodoPage then WGRRefreshTodoPage() end
+        end
+        return true,link,destinationGUID
+    end
     if destinationGUID==sourceGUID then
         source.lastBag=bagID;source.lastSlot=slotID
         source.lastSource=destinationScope
         source.markedBy=source.markedBy or source.owner
-        source.owner=WGRStorageCleanupManualOwnerForSource(destinationScope,(UnitName and UnitName('player')) or nil) or source.owner
+        source.owner=WGRStorageCleanupManualOwnerForSource(destinationScope,WGRStorageCleanupCurrentIdentity()) or source.owner
         source.identitySourceVersion=destinationScope and 1 or source.identitySourceVersion
         return true,link,destinationGUID
     end
@@ -1089,7 +1190,7 @@ function WGRStorageCleanupTransferManualOverrideByGUID(sourceGUID,bagID,slotID,e
     moved.lastBag=bagID;moved.lastSlot=slotID
     moved.lastSource=destinationScope
     moved.markedBy=moved.markedBy or moved.owner
-    moved.owner=WGRStorageCleanupManualOwnerForSource(destinationScope,(UnitName and UnitName('player')) or nil) or moved.owner
+    moved.owner=WGRStorageCleanupManualOwnerForSource(destinationScope,WGRStorageCleanupCurrentIdentity()) or moved.owner
     moved.identitySourceVersion=destinationScope and 1 or moved.identitySourceVersion
     marks[destinationGUID]=moved
     marks[sourceGUID]=nil
@@ -1189,26 +1290,33 @@ function WGRStorageCleanupReconcileManualOverrideMovement(before,after)
                             copy.lastSource=destination.item.source or
                                 WGRStorageCleanupBagSource(destination.item.bagID)
                             copy.markedBy=copy.markedBy or copy.owner
-                            copy.owner=WGRStorageCleanupManualOwnerForSource(copy.lastSource,(UnitName and UnitName('player')) or nil) or copy.owner
+                            copy.owner=WGRStorageCleanupManualOwnerForSource(copy.lastSource,WGRStorageCleanupCurrentIdentity()) or copy.owner
                             copy.identitySourceVersion=copy.lastSource and 1 or copy.identitySourceVersion
                             copies[index]={old=entry.guid,new=destination.guid,mark=copy,
                                 oldItem=entry.item,newItem=destination.item,
                                 bagID=destination.item.bagID,slotID=destination.item.slotID}
                         end
+                        local removedCurrent=WGRIsCharacterRemoved and
+                            WGRIsCharacterRemoved(WGRStorageCleanupCurrentIdentity())==true
                         for _,entry in ipairs(copies) do marks[entry.old]=nil end
                         for _,entry in ipairs(copies) do
-                            marks[entry.new]=entry.mark
+                            local destinationSource=entry.newItem and entry.newItem.source
+                            local terminalLocal=removedCurrent and
+                                (destinationSource=='BAGS' or destinationSource=='PERSONAL_BANK')
+                            if not terminalLocal then
+                                marks[entry.new]=entry.mark
+                            else
+                                -- A manual drag into Removed local Bags/PBK
+                                -- crosses the same terminal boundary as the
+                                -- controlled mover: do not carry WBGR state in.
+                                marks[entry.new]=nil
+                            end
                             WGRStorageCleanupActiveAutoMarks[entry.old]=nil
                             WGRStorageCleanupActiveAutoMarks[entry.new]=nil
                             if WGRRefreshCopyOverlay then WGRRefreshCopyOverlay(entry.bagID,entry.slotID) end
-                            -- v0.72av: manual drag/drop reconciliation already
-                            -- proved an exact old GUID -> exact new GUID mapping.
-                            -- Tell the visible Storage Cleanup manual audit about
-                            -- that same physical relocation so its displayed row
-                            -- and movement controls follow the item too. This is
-                            -- presentation-only; it does not refresh or re-authorize
-                            -- the stale cleanup decision.
-                            if WGRStorageCleanupNotifyManualOverrideMoved then
+                            if terminalLocal and WGRStorageCleanupNotifyRemovedTerminalMove then
+                                WGRStorageCleanupNotifyRemovedTerminalMove(entry.oldItem,entry.newItem,entry.old,entry.new)
+                            elseif WGRStorageCleanupNotifyManualOverrideMoved then
                                 WGRStorageCleanupNotifyManualOverrideMoved(
                                     entry.oldItem,entry.newItem,entry.old,entry.new)
                             end
@@ -1400,7 +1508,7 @@ end
 function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
     if not WGRStorageCleanupGetSettings().enabled then return 0,'Storage Cleanup is OFF' end
     local perfStart=WGRPerfNow and WGRPerfNow() or 0
-    local owner=(type(UnitName)=='function' and UnitName('player')) or nil
+    local owner=WGRStorageCleanupCurrentIdentity()
     if not owner then return 0,'Current character unavailable' end
 
     -- v0.73f: a merchant BAG_UPDATE cannot clear anything unless this
@@ -1412,7 +1520,7 @@ function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
         for _,mark in pairs(WGRStorageCleanupMarkTable()) do
             local bag=type(mark)=='table' and tonumber(mark.lastBag) or nil
             if type(mark)=='table' and mark.mode=='DISPOSE'
-                and mark.reason=='STAGED_VERIFIED_SURPLUS' and mark.owner==owner
+                and mark.reason=='STAGED_VERIFIED_SURPLUS' and WGRStorageCleanupSameCharacter(mark.owner,owner)
                 and bag~=nil and bag>=0 and bag<=4 then
                 candidate=true
                 break
@@ -1444,7 +1552,7 @@ function WGRStorageCleanupPruneMissingStagedDisposeMarks(requireFull)
     for guid,mark in pairs(marks) do
         if type(mark)=='table' and mark.mode=='DISPOSE'
             and mark.reason=='STAGED_VERIFIED_SURPLUS'
-            and mark.owner==owner and not live[tostring(guid)] then
+            and WGRStorageCleanupSameCharacter(mark.owner,owner) and not live[tostring(guid)] then
             local eligible=requireFull
             if not eligible then
                 local bag=tonumber(mark.lastBag)
@@ -1541,14 +1649,14 @@ function WGRStorageCleanupStockPossibleDisposeCount(stock)
             if mark.lastSource=='WARBAND_BANK' then
                 sourceMatch=stock.cleanupOwner=='Shared Warbank' and stock.cleanupLocation=='WBK'
             elseif mark.lastSource=='PERSONAL_BANK' then
-                sourceMatch=mark.owner==stock.cleanupOwner and stock.cleanupLocation=='PBK'
+                sourceMatch=WGRStorageCleanupSameCharacter(mark.owner,stock.cleanupOwner) and stock.cleanupLocation=='PBK'
             elseif mark.lastSource=='BAGS' then
-                sourceMatch=mark.owner==stock.cleanupOwner and stock.cleanupLocation=='BAG'
+                sourceMatch=WGRStorageCleanupSameCharacter(mark.owner,stock.cleanupOwner) and stock.cleanupLocation=='BAG'
             end
         end
         if type(mark)=='table' and mark.mode=='DISPOSE' and sourceMatch and
             mark.generation==WGRStorageCleanupMarkGeneration() and
-            (mark.owner==stock.cleanupOwner or mark.lastSource=='WARBAND_BANK') and mark.link==stock.itemLink then
+            (WGRStorageCleanupSameCharacter(mark.owner,stock.cleanupOwner) or mark.lastSource=='WARBAND_BANK') and mark.link==stock.itemLink then
             if mark.reason~='AUTO_VERIFIED' or
                 (WGRStorageCleanupActiveAutoMarks[guid]==mark and
                  mark.approvalGroup and
@@ -1623,7 +1731,7 @@ function WGRStorageCleanupValidateOutgoingDisposalMailEntry(entry,sender)
     if not WGRStorageCleanupGetSettings().enabled then return false end
     local mark=WGRStorageCleanupMarkTable()[entry.guid]
     return type(mark)=='table' and mark.mode=='DISPOSE' and
-        mark.link==entry.itemLink and mark.owner==sender and
+        mark.link==entry.itemLink and WGRStorageCleanupSameCharacter(mark.owner,sender) and
         mark.generation==WGRStorageCleanupMarkGeneration()
 end
 
@@ -1637,7 +1745,7 @@ function WGRStorageCleanupCompleteDisposalMail(entries,recipient)
     for _,entry in ipairs(entries) do
         local mark=type(entry)=='table' and marks[entry.guid]
         if mark and mark.mode=='DISPOSE' and mark.link==entry.itemLink and
-            mark.owner==(UnitName and UnitName('player')) and
+            WGRStorageCleanupSameCharacter(mark.owner,WGRStorageCleanupCurrentIdentity()) and
             mark.generation==WGRStorageCleanupMarkGeneration() then
             -- Sent items can no longer occupy their original bag GUID. If
             -- they do, refuse to clear rather than guess what was mailed.
@@ -1664,6 +1772,13 @@ function WGRStorageCleanupCompleteDisposalMail(entries,recipient)
                 end
             else uncertain=true end
             if not present and not uncertain then
+                -- Preserve whether this exact outgoing physical copy was an
+                -- explicit manual DISPOSE decision before its sender-side GUID
+                -- disappears. The receiver gets a new GUID, so this provenance
+                -- must travel with the verified disposal-mail transfer rather
+                -- than being inferred from item link or destination later.
+                entry.manualDispose=(mark.reason==nil or mark.reason=='MANUAL' or
+                    mark.reason=='MANUAL_DISPOSAL_MAIL_RECOVERY') and true or false
                 marks[entry.guid]=nil
                 WGRStorageCleanupActiveAutoMarks[entry.guid]=nil
                 completed[#completed+1]=entry
@@ -1684,7 +1799,7 @@ function WGRStorageCleanupCompleteDisposalMail(entries,recipient)
         -- v0.68p: a sent item remains pending, not disposed. The persistent
         -- recipient-side ledger exists even when the recipient is Removed.
         if WGRDisposalMailRecordSend then
-            WGRDisposalMailRecordSend(completed,recipient,UnitName and UnitName('player'))
+            WGRDisposalMailRecordSend(completed,recipient,WGRStorageCleanupCurrentIdentity())
         end
         WGRStorageCleanupInvalidateApprovalGroups(changed,not next(changed))
         if RefreshBagnonCleanupOverlays then RefreshBagnonCleanupOverlays() end
@@ -1700,12 +1815,32 @@ end
 
 -- A verified inbound disposal-mail transfer uses a NEW physical GUID on
 -- the receiving character. This does not silently apply marks to other copies
--- with the same link. Removed disposal alts may receive this previously
--- authorized status without joining the active routing roster.
-function WGRStorageCleanupAdoptReceivedDisposalCopy(bagID,slotID,expectedLink,reason)
+-- with the same link. Active recipients preserve the authorized DISPOSE state;
+-- Removed recipients are terminal local sinks and retire WBGR state on receipt.
+function WGRStorageCleanupAdoptReceivedDisposalCopy(bagID,slotID,expectedLink,reason,sourceGUID)
     local guid,link=WGRStorageCleanupCurrentCopy(bagID,slotID,expectedLink)
     if not guid or not link then return false,'Received physical copy unavailable' end
     local marks=WGRStorageCleanupMarkTable()
+    local removed=WGRIsCharacterRemoved and
+        WGRIsCharacterRemoved(WGRStorageCleanupCurrentIdentity())==true
+    if removed then
+        -- A Removed recipient is a terminal local sink. Receipt is still
+        -- reconciled in the durable mail ledger, but the item must not become
+        -- a new local DISPOSE To Do/override inside WBGR. Retire only exact
+        -- proven aliases for this exact received physical copy.
+        marks[guid]=nil
+        WGRStorageCleanupActiveAutoMarks[guid]=nil
+        if type(sourceGUID)=='string' and sourceGUID~='' and sourceGUID~=guid then
+            local sourceMark=marks[sourceGUID]
+            if sourceMark and sourceMark.mode=='DISPOSE' and sourceMark.link==link then
+                marks[sourceGUID]=nil
+                WGRStorageCleanupActiveAutoMarks[sourceGUID]=nil
+            end
+        end
+        if WGRRefreshCopyOverlay then WGRRefreshCopyOverlay(bagID,slotID) end
+        if WGRScheduleGearFinderRefresh then WGRScheduleGearFinderRefresh(.1) end
+        return true,'Removed destination: local copy exits WBGR'
+    end
     local existing=marks[guid]
     if existing and existing.mode=='KEEP' then
         return false,'Physical copy already protected with KEEP'
@@ -1713,26 +1848,36 @@ function WGRStorageCleanupAdoptReceivedDisposalCopy(bagID,slotID,expectedLink,re
     if existing and existing.mode=='DISPOSE' and existing.link==link then
         return true
     end
-    -- Never suppress an immediate usable upgrade even after a disposal-mail
-    -- transfer. Leave the inbound reminder for review instead.
-    -- Preserve BOTH return values. Lua's `fn and fn(link)` expression
-    -- collapses multiple returns to one, so `status` was always nil and
-    -- ordinary non-Removed recipients could never adopt a verified receipt.
+    -- A manually marked DISPOSE copy is an explicit player decision and must
+    -- remain authoritative across mail/GUID changes. Automatic/staged disposal
+    -- mail keeps the cautious recipient-side upgrade safeguard below.
+    local manual=(reason=='MANUAL' or reason=='MANUAL_DISPOSAL_MAIL_RECOVERY')
     local recommendation,status
-    if WGRBuildLoadedItemRecommendation then
+    if not manual and WGRBuildLoadedItemRecommendation then
         recommendation,status=WGRBuildLoadedItemRecommendation(link)
     end
-    local removed=WGRIsCharacterRemoved and
-        WGRIsCharacterRemoved(UnitName and UnitName('player'))
-    if not removed and (status~='ready' or not recommendation or
+    if not manual and not removed and (status~='ready' or not recommendation or
         (recommendation.kind~='holder' and recommendation.kind~='sell' and
          recommendation.kind~='no_current_upgrade')) then
         return false,'New recipient has an immediate equipment upgrade or unresolved routing'
     end
-    marks[guid]={mode='DISPOSE',link=link,owner=UnitName and UnitName('player'),
+    marks[guid]={mode='DISPOSE',link=link,owner=WGRStorageCleanupCurrentIdentity(),
         reason=reason or 'RECEIVED_DISPOSAL_MAIL',
         generation=WGRStorageCleanupMarkGeneration(),lastBag=bagID,lastSlot=slotID,
+        mailSourceGUID=manual and sourceGUID or nil,
         markedAt=(GetServerTime and GetServerTime()) or (time and time()) or 0}
+    -- The verified mail ledger supplied the exact sender GUID for this exact
+    -- received copy. If an older build left the manual sender record behind,
+    -- retire that proven alias immediately. This is GUID lineage, not link
+    -- matching; identical unrelated copies are untouched.
+    if manual and type(sourceGUID)=='string' and sourceGUID~='' and sourceGUID~=guid then
+        local sourceMark=marks[sourceGUID]
+        if WGRStorageCleanupPersistentManualRecord(sourceMark)
+            and sourceMark.mode=='DISPOSE' and sourceMark.link==link then
+            marks[sourceGUID]=nil
+            WGRStorageCleanupActiveAutoMarks[sourceGUID]=nil
+        end
+    end
     if WGRRefreshCopyOverlay then WGRRefreshCopyOverlay(bagID,slotID) end
     if WGRScheduleGearFinderRefresh then WGRScheduleGearFinderRefresh(.1) end
     return true
@@ -1769,6 +1914,16 @@ function WGRStorageCleanupCountCurrentMarked(source)
     end
     local count=0
     local guids={}
+    -- v0.73aa: To Do already walks these exact marked copies to build the
+    -- count/signature. Capture their live binding during that same walk so
+    -- the row renderer never performs a second full-bag DISPOSE scan merely
+    -- to decide whether the current character is the final destination.
+    local bindingCounts={WARBAND=0,BOE=0,UNKNOWN=0}
+    -- v0.73bj: the To Do row already walks every exact marked copy here.
+    -- Preserve those same live physical records by binding so the DISPOSE
+    -- transport buttons can move only the copies represented by that row.
+    -- This avoids a second bag/bank scan and keeps movement GUID-scoped.
+    local bindingRecords={WARBAND={},BOE={},UNKNOWN={}}
     for _,bag in ipairs(ids) do
         local slots=C_Container and C_Container.GetContainerNumSlots and C_Container.GetContainerNumSlots(bag) or 0
         for slot=1,slots do
@@ -1779,12 +1934,22 @@ function WGRStorageCleanupCountCurrentMarked(source)
             if link and WGRStorageCleanupIsDisposeCopy(bag,slot,link) and
                 not (WGRItemIsIgnored and WGRItemIsIgnored(link)) then
                 count=count+1
+                local binding=WGRStorageCleanupGetLiveBinding and
+                    WGRStorageCleanupGetLiveBinding(bag,slot) or 'UNKNOWN'
+                if binding~='WARBAND' and binding~='BOE' then binding='UNKNOWN' end
+                bindingCounts[binding]=(bindingCounts[binding] or 0)+1
                 -- Build a physical-copy signature for dismissal identity,
                 -- not a link-only/slot-only summary.  Never use it to decide
                 -- routing or physical disposal.
                 local guid=WGRStorageCleanupGetPhysicalCopyGUID and
                     WGRStorageCleanupGetPhysicalCopyGUID(bag,slot)
-                if guid then guids[#guids+1]=guid end
+                if guid then
+                    guids[#guids+1]=guid
+                    bindingRecords[binding][#bindingRecords[binding]+1]={
+                        bagID=bag,slotID=slot,itemLink=link,guid=guid,
+                        binding=binding,source=source,
+                    }
+                end
             end
         end
     end
@@ -1796,7 +1961,7 @@ function WGRStorageCleanupCountCurrentMarked(source)
         end
         hash=(hash*33+124)%2147483647
     end
-    return count,tostring(count)..'-'..tostring(hash)
+    return count,tostring(count)..'-'..tostring(hash),bindingCounts,bindingRecords
 end
 
 -- v0.69a: Retention quality tie-breaker. Item level remains absolute: these
@@ -1817,6 +1982,37 @@ local WGRStorageCleanupRetentionStatKeys={
     avoidance={'ITEM_MOD_CR_AVOIDANCE_SHORT','ITEM_MOD_AVOIDANCE_RATING_SHORT','ITEM_MOD_AVOIDANCE_SHORT'},
     indestructible={'ITEM_MOD_CR_STURDINESS_SHORT','ITEM_MOD_INDESTRUCTIBLE_SHORT'},
 }
+
+-- v0.73i: One canonical bonus-priority source for every place WBGR needs to
+-- rank otherwise-equivalent physical copies. There is no UI for changing this
+-- yet, but the accessor already accepts a future SavedVariables override so a
+-- later user-configurable order automatically applies to both retention and
+-- Gear Finder display ordering instead of creating two independent settings.
+local WGRRetentionBonusDefaultPriority={
+    'sockets','leech','speed','avoidance','indestructible',
+}
+local WGRRetentionBonusPriorityKeys={
+    sockets=true,leech=true,speed=true,avoidance=true,indestructible=true,
+}
+
+function WGRGetRetentionBonusPriority()
+    local configured=WarboundGearRouterDB
+        and WarboundGearRouterDB.routingSettings
+        and WarboundGearRouterDB.routingSettings.retentionBonusPriority
+
+    if type(configured)=='table' and #configured==#WGRRetentionBonusDefaultPriority then
+        local seen={}
+        for _,key in ipairs(configured) do
+            if not WGRRetentionBonusPriorityKeys[key] or seen[key] then
+                return WGRRetentionBonusDefaultPriority
+            end
+            seen[key]=true
+        end
+        return configured
+    end
+
+    return WGRRetentionBonusDefaultPriority
+end
 
 local function WGRStorageCleanupPositiveStat(stats,keys)
     if type(stats)~='table' then return false end
@@ -1896,19 +2092,46 @@ function WGRStorageCleanupRetentionBonusSummary(itemOrLink)
     return #out>0 and table.concat(out,', ') or 'None',nil
 end
 
-local function WGRStorageCleanupRetentionBetter(a,b)
-    local ap,bp=WGRStorageCleanupGetRetentionBonusProfile(a),WGRStorageCleanupGetRetentionBonusProfile(b)
+function WGRRetentionBonusProfileBetter(ap,bp)
+    ap=type(ap)=='table' and ap or {known=false}
+    bp=type(bp)=='table' and bp or {known=false}
+
     -- Complete profiles sort ahead for determinism; an unknown profile that
-    -- crosses the actual KEEP/SURPLUS boundary is protected below.
+    -- crosses the actual KEEP/SURPLUS boundary is protected by Cleanup below.
     if ap.known~=bp.known then return ap.known end
-    if ap.known then
-        local as,bs=tonumber(ap.sockets) or 0,tonumber(bp.sockets) or 0
-        if as~=bs then return as>bs end
-        for _,key in ipairs({'leech','speed','avoidance','indestructible'}) do
-            if ap[key]~=bp[key] then return ap[key]==true end
+    if not ap.known then return nil end
+
+    for _,key in ipairs(WGRGetRetentionBonusPriority()) do
+        if key=='sockets' then
+            local av,bv=tonumber(ap.sockets) or 0,tonumber(bp.sockets) or 0
+            if av~=bv then return av>bv end
+        elseif ap[key]~=bp[key] then
+            return ap[key]==true
         end
     end
+
     return nil
+end
+
+function WGRRetentionBonusBetter(a,b)
+    return WGRRetentionBonusProfileBetter(
+        WGRStorageCleanupGetRetentionBonusProfile(a),
+        WGRStorageCleanupGetRetentionBonusProfile(b)
+    )
+end
+
+function WGRRetentionBonusHasAny(itemOrLink)
+    local profile=WGRStorageCleanupGetRetentionBonusProfile(itemOrLink)
+    if not profile or not profile.known then return false end
+    return (tonumber(profile.sockets) or 0)>0
+        or profile.leech==true
+        or profile.speed==true
+        or profile.avoidance==true
+        or profile.indestructible==true
+end
+
+local function WGRStorageCleanupRetentionBetter(a,b)
+    return WGRRetentionBonusBetter(a,b)
 end
 
 -- Storage Cleanup retention planner. This is NOT a routing or movement engine.
@@ -2145,8 +2368,12 @@ end
 
 local function WGRStorageCleanupSnapshotIdentity()
     local name = (type(UnitName)=='function' and UnitName('player')) or 'Unknown'
-    local realm = (type(GetNormalizedRealmName)=='function' and GetNormalizedRealmName())
-        or (type(GetRealmName)=='function' and GetRealmName()) or ''
+    -- Canonical WBGR identity preserves Blizzard's real realm spelling.
+    -- GetNormalizedRealmName() is only appropriate for operational mail
+    -- addressing; using it here can create a non-roster identity such as
+    -- Name-ScarletCrusade instead of Name-Scarlet Crusade.
+    local realm = (type(GetRealmName)=='function' and GetRealmName())
+        or (type(GetNormalizedRealmName)=='function' and GetNormalizedRealmName()) or ''
     local guid = type(UnitGUID)=='function' and UnitGUID('player') or nil
     -- The GUID is more robust than a character's name after renaming or transfer.
     local key = guid or (tostring(name)..'-'..tostring(realm))
@@ -2193,23 +2420,42 @@ local function WGRStorageCleanupSnapshotSection(records,classification,location,
             and WGRIsSupportedGearItem
             and WGRIsSupportedGearItem(item.itemLink) then
             local link=tostring(item.itemLink or '')
-            local name,_,_,_,required,_,_,_,equipLoc
-            if C_Item and type(C_Item.GetItemInfo)=='function' then
-                name,_,_,_,required,_,_,_,equipLoc=C_Item.GetItemInfo(link)
+            -- v0.73dk: persist the static equipment facts while the physical
+            -- copy is observed.  Offline retention must not depend on the full
+            -- GetItemInfo cache being warm on some later character/login.
+            local instant=GetInstantItemInfo and GetInstantItemInfo(link) or nil
+            local name=item.itemName
+            local required=item.minLevel
+            local equipLoc=item.cleanupEquipLoc or item.equipLoc
+                or (instant and instant.equipLoc)
+            local subtype=item.itemSubType or (instant and instant.itemSubType)
+            if ((not name or name=='') or required==nil or not equipLoc or equipLoc=='')
+                and C_Item and type(C_Item.GetItemInfo)=='function' then
+                local loadedName,_,_,_,loadedRequired,_,loadedSubtype,_,loadedEquipLoc=
+                    C_Item.GetItemInfo(link)
+                if not name or name=='' then name=loadedName end
+                if required==nil then required=loadedRequired end
+                if not subtype or subtype=='' then subtype=loadedSubtype end
+                if not equipLoc or equipLoc=='' then equipLoc=loadedEquipLoc end
             end
             local ilvl=tonumber(item.itemLevel)
             if not ilvl and type(GetItemLevel)=='function' then ilvl=tonumber(GetItemLevel(link)) end
-            if not ilvl or ilvl<=0 or not name then complete=false end
+            -- Item names are presentation only; a missing live name must not
+            -- invalidate an otherwise fully described offline physical copy.
+            if not ilvl or ilvl<=0 or not equipLoc or equipLoc=='' then complete=false end
             local retention=WGRStorageCleanupGetRetentionBonusProfile(item)
             entries[#entries+1]={
                 itemLink=link,
-                itemID=tonumber(link:match('item:(%d+)')),
-                itemName=tostring(item.itemName or name or link),
+                itemID=tonumber(link:match('item:(%d+)')) or (instant and instant.itemID),
+                itemName=tostring(name or link),
                 itemLevel=ilvl or 0,
-                requiredLevel=tonumber(item.minLevel) or tonumber(required) or 0,
+                requiredLevel=tonumber(required) or 0,
                 binding=item.binding or 'UNKNOWN',
                 category=tostring(item.cleanupGroupLabel or equipLoc or 'Other'),
                 equipLoc=equipLoc or '',
+                itemSubType=subtype or '',
+                itemClassID=instant and instant.classID or nil,
+                itemSubclassID=instant and instant.subclassID or nil,
                 location=location,
                 bagID=item.bagID,
                 slotID=item.slotID,
@@ -2265,9 +2511,10 @@ local function WGRStorageCleanupForgetRemoved(name)
     if type(saved)~='table' or type(saved.characters)~='table' then return false end
     local changed=false
     for key,record in pairs(saved.characters) do
-        if type(record)=='table' and type(record.name)=='string'
-            and (name==nil or string.lower(record.name)==string.lower(name))
-            and WGRStorageCleanupIsRemoved(record.name) then
+        local recordIdentity=WGRStorageCleanupRecordIdentity(record)
+        if type(record)=='table' and recordIdentity
+            and (name==nil or WGRStorageCleanupSameCharacter(recordIdentity,name))
+            and WGRStorageCleanupIsRemoved(recordIdentity) then
             saved.characters[key]=nil
             changed=true
         end
@@ -2501,17 +2748,26 @@ end
 -- only. Only an explicit audit supplies historical KEEP/SURPLUS labels.
 local function WGRStorageCleanupWriteObservedSnapshot(records,pbkOpen,wbkOpen,classification)
     if not WGRStorageCleanupGetSettings().enabled then return end
-    -- A Removed alt cannot recreate records even through an explicit scan.
-    if WGRStorageCleanupIsRemoved((type(UnitName)=='function' and UnitName('player')) or nil) then return end
+    local removed=WGRStorageCleanupIsRemoved(WGRStorageCleanupCurrentIdentity())
     local saved,monitor=WGRStorageCleanupEnsureMonitoring()
     saved.schemaVersion=1
     local key,name,realm,guid=WGRStorageCleanupSnapshotIdentity()
-    local char=saved.characters[key]
-    if type(char)~='table' then char={sections={}};saved.characters[key]=char end
-    if type(char.sections)~='table' then char.sections={} end
-    char.name=name;char.realm=realm;char.guid=guid
+    local char
+    if not removed then
+        char=saved.characters[key]
+        if type(char)~='table' then char={sections={}};saved.characters[key]=char end
+        if type(char.sections)~='table' then char.sections={} end
+        char.name=name;char.realm=realm;char.guid=guid
+        -- Do not reconstruct current-character identity from a realm presentation.
+        -- The native provider already owns the authoritative canonical Name-Realm.
+        char.identity=(WGRDataGetCurrentCharacterCanonicalIdentity
+            and WGRDataGetCurrentCharacterCanonicalIdentity())
+            or (WGRDataGetCanonicalCharacterIdentity
+                and WGRDataGetCanonicalCharacterIdentity(tostring(name)..'-'..tostring(realm)))
+            or (tostring(name)..'-'..tostring(realm))
+    end
     local stamp=WGRStorageCleanupSnapshotTime()
-    char.lastSeen=stamp
+    if char then char.lastSeen=stamp end
     local explicitClassification=classification~=nil
     classification=classification or {}
     local changedGroups={}
@@ -2538,8 +2794,13 @@ local function WGRStorageCleanupWriteObservedSnapshot(records,pbkOpen,wbkOpen,cl
         if global then changedAll=true end
         return section
     end
-    char.sections.BAG=observe('BAG',char.sections.BAG)
-    if pbkOpen then char.sections.PBK=observe('PBK',char.sections.PBK) end
+    if char then
+        char.sections.BAG=observe('BAG',char.sections.BAG)
+        if pbkOpen then char.sections.PBK=observe('PBK',char.sections.PBK) end
+    end
+    -- WBK is account-owned even when the current character is Removed. A
+    -- Removed bank/disenchant alt can therefore refresh shared retention stock
+    -- without recreating any personal BAG/PBK snapshot for itself.
     if wbkOpen then saved.warbank=observe('WBK',saved.warbank) end
     -- The preview cache revision still tracks every snapshot write. Approval
     -- confidence tracks only actual changes in physical inventory/trust.
@@ -2599,8 +2860,9 @@ function WGRStorageCleanupUpdateAccountSnapshotRetentionReasons(details)
     for _,char in pairs(saved.characters or {}) do
         if type(char)=='table' and type(char.name)=='string' then
             local sections=char.sections or {}
-            updateSection(sections.BAG,char.name,'BAG')
-            updateSection(sections.PBK,char.name,'PBK')
+            local owner=WGRStorageCleanupRecordIdentity(char) or char.name
+            updateSection(sections.BAG,owner,'BAG')
+            updateSection(sections.PBK,owner,'PBK')
         end
     end
     updateSection(saved.warbank,'Shared Warbank','WBK')
@@ -2637,9 +2899,10 @@ function WGRStorageCleanupUpdateSnapshotRetentionReasons(records,keep)
     local char
     if guid and type(saved.characters)=='table' then char=saved.characters[guid] end
     if not char and type(saved.characters)=='table' then
-        local name=(type(UnitName)=='function' and UnitName('player')) or ''
+        local name=WGRStorageCleanupCurrentIdentity() or ''
         for _,candidate in pairs(saved.characters) do
-            if type(candidate)=='table' and tostring(candidate.name):lower()==tostring(name):lower() then
+            if type(candidate)=='table' and WGRStorageCleanupSameCharacter(
+                WGRStorageCleanupRecordIdentity(candidate), name) then
                 char=candidate;break
             end
         end
@@ -2664,14 +2927,17 @@ end
 -- This deliberately does not classify or modify any physical inventory,
 -- routing decisions, frozen transfers, or persistent disposal status.
 -- A saved location is only a historical observation, NEVER disposal proof.
-function WGRStorageCleanupGetAccountSnapshotCandidates()
+function WGRStorageCleanupGetAccountSnapshotCandidates(cooperate)
+    -- Reconcile any exact sender-GUID aliases left by older confirmed manual
+    -- disposal-mail transfers before saved marks can withhold offline stock.
+    WGRStorageCleanupPruneConfirmedDisposalMailSourceAliases()
     local result={records={},incoming={},scannedCharacters=0,scannedItems=0,
         incomingCount=0,maxLevelCharacters=0,incomingStale=0,incomingUnverified=0,
         incomingIncompleteSections=0,incomingStaleSections=0,
         staleSections=0,incompleteSections=0,missingLevelingCharacters=0,
         provisionalSections=0,provisionalItems=0,incomingProvisionalSections=0,
         incomingProvisionalItems=0,
-        unresolvedBindings=0,skippedMaxLevelItems=0,sharedItems=0}
+        unresolvedBindings=0,skippedMaxLevelItems=0,sharedItems=0,ownerDiagnostics={}}
     local saved=WGRStorageCleanupGetInventorySnapshots()
     if not WGRStorageCleanupGetSettings().enabled or not saved then
         result.unavailable=true
@@ -2713,6 +2979,7 @@ function WGRStorageCleanupGetAccountSnapshotCandidates()
             else result.provisionalSections=result.provisionalSections+1 end
         end
         for _,entry in ipairs(section.items or {}) do
+            if cooperate then cooperate() end
             if WGRIsSupportedGearItem
                 and WGRIsSupportedGearItem(entry.itemLink) then
             if isIncoming then
@@ -2759,14 +3026,33 @@ function WGRStorageCleanupGetAccountSnapshotCandidates()
         end
     end
     for _,char in pairs(saved.characters or {}) do
-        if type(char)=='table' and type(char.name)=='string' and char.name~=''
-            and not WGRStorageCleanupIsRemoved(char.name) then
-            local name=char.name
-            seenNames[string.lower(name)]=true
+        if cooperate then cooperate() end
+        local identity=WGRStorageCleanupRecordIdentity(char)
+        if type(char)=='table' and identity and identity~=''
+            and not WGRStorageCleanupIsRemoved(identity) then
+            local name=identity
+            local seenKey=WGRDataGetCanonicalCharacterKey
+                and WGRDataGetCanonicalCharacterKey(name)
+                or string.lower(name)
+            seenNames[seenKey]=true
             result.scannedCharacters=result.scannedCharacters+1
             local character=FindCharacterByName and FindCharacterByName(name)
             local level=character and WGRGetCharacterLevel and tonumber(WGRGetCharacterLevel(character))
-            -- Level-90 characters such as Arikanna accumulate incoming
+            local sections=char.sections or {}
+            local bag=sections.BAG
+            local pbk=sections.PBK
+            result.ownerDiagnostics[#result.ownerDiagnostics+1]={
+                identity=name,storedIdentity=char.identity,storedName=char.name,storedRealm=char.realm,
+                resolved=character~=nil,level=level,
+                bagItems=type(bag)=='table' and #(bag.items or {}) or 0,
+                bagComplete=type(bag)=='table' and bag.complete~=false or false,
+                bagGeneration=type(bag)=='table' and tonumber(bag.trackingGeneration) or nil,
+                pbkItems=type(pbk)=='table' and #(pbk.items or {}) or 0,
+                pbkComplete=type(pbk)=='table' and pbk.complete~=false or false,
+                pbkGeneration=type(pbk)=='table' and tonumber(pbk.trackingGeneration) or nil,
+                currentGeneration=currentGeneration,
+            }
+            -- Level-90 characters can accumulate incoming
             -- equipment, but do NOT create future demand or provide confirmed
             -- holder stock. BAG/PBK here remain a separate read-only pool.
             if level and level>=maxLevel then
@@ -2786,10 +3072,14 @@ function WGRStorageCleanupGetAccountSnapshotCandidates()
     if saved.warbank then addSection(saved.warbank,'Shared Warbank','WBK')
     else result.incompleteSections=result.incompleteSections+1 end
     for _,name in ipairs(GetActiveRoutingPriority and GetActiveRoutingPriority() or {}) do
+        if cooperate then cooperate() end
         local char=FindCharacterByName and FindCharacterByName(name)
         local level=char and WGRGetCharacterLevel and tonumber(WGRGetCharacterLevel(char))
         if not level or level<maxLevel then
-            if not seenNames[string.lower(tostring(name))] then
+            local seenKey=WGRDataGetCanonicalCharacterKey
+                and WGRDataGetCanonicalCharacterKey(name)
+                or string.lower(tostring(name))
+            if not seenNames[seenKey] then
                 result.missingLevelingCharacters=result.missingLevelingCharacters+1
             end
         end

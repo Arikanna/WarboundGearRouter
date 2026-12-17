@@ -43,16 +43,24 @@ local function WGRDiscoverCharacterNames()
     local names = {}
     local seen = {}
 
-    if DataStore
-        and DataStore.GetCharacters
+    if WGRDataProviderHas("GetCharacters")
+        and WGRDataProviderHas("GetCharacterName")
     then
+        local characters =
+            WGRDataGetAccountCharacters
+            and WGRDataGetAccountCharacters()
+            or WGRDataGetCharacters()
+            or {}
+
         for _, character
             in pairs(
-                DataStore:GetCharacters()
+                characters
             )
         do
             local name =
-                DataStore:GetCharacterName(
+                WGRDataGetCharacterRoutingIdentity
+                and WGRDataGetCharacterRoutingIdentity(character)
+                or WGRDataGetCharacterName(
                     character
                 )
 
@@ -111,6 +119,66 @@ local function WGRBuildInitialRoutingPriority()
 end
 
 
+-- Stable identity helpers used by roster/remove state.  A character may be
+-- referenced by a legacy short name or a canonical Name-Realm identity, but
+-- comparisons here must always collapse to the same resolved character.
+local function WGRRoutingIdentityKey(identity)
+    if identity == nil then return nil end
+
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(identity)
+        or identity
+
+    if canonical == nil or tostring(canonical) == "" then return nil end
+    return string.lower(tostring(canonical))
+end
+
+local function WGRRemoveIdentityFromPriorityList(list, identity)
+    if type(list) ~= "table" then return nil, false end
+
+    local targetKey = WGRRoutingIdentityKey(identity)
+    if not targetKey then return nil, false end
+
+    local firstIndex = nil
+    local changed = false
+    for index = #list, 1, -1 do
+        if WGRRoutingIdentityKey(list[index]) == targetKey then
+            firstIndex = index
+            table.remove(list, index)
+            changed = true
+        end
+    end
+
+    return firstIndex, changed
+end
+
+local function WGRClearRemovedAliasesForIdentity(identity)
+    if type(WarboundGearRouterDB) ~= "table"
+        or type(WarboundGearRouterDB.removedCharacters) ~= "table"
+    then
+        return false
+    end
+
+    local targetKey = WGRRoutingIdentityKey(identity)
+    if not targetKey then return false end
+
+    local changed = false
+    for stateKey, record in pairs(WarboundGearRouterDB.removedCharacters) do
+        local sourceIdentity = stateKey
+        if type(record) == "table" then
+            sourceIdentity = record.identity or record.name or stateKey
+        end
+
+        if WGRRoutingIdentityKey(sourceIdentity) == targetKey then
+            WarboundGearRouterDB.removedCharacters[stateKey] = nil
+            changed = true
+        end
+    end
+
+    return changed
+end
+
 -- Cross-module removed-character check. Other modules intentionally call this.
 WGRIsCharacterRemoved = nil
 
@@ -132,15 +200,29 @@ local function WGRNormalizeRoutingPriority(
         if name
             and tostring(name) ~= ""
         then
-            local cleanName =
+            local rawName =
                 tostring(name)
+
+            local cleanName =
+                WGRDataCanonicalizeRoutingIdentity
+                and WGRDataCanonicalizeRoutingIdentity(rawName)
+                or rawName
 
             local key =
                 string.lower(
                     cleanName
                 )
 
-            if not seen[key]
+            local ambiguousLegacy =
+                WGRDataIsAmbiguousLegacyName
+                and WGRDataIsAmbiguousLegacyName(rawName)
+
+            -- A bare legacy name shared by multiple realms has no stable
+            -- identity. Drop that stale alias and let discovery append the
+            -- exact Name-Realm records instead of allowing the alias to change
+            -- meaning when the player changes realms.
+            if not ambiguousLegacy
+                and not seen[key]
                 and not WGRIsCharacterRemoved(
                     cleanName
                 )
@@ -190,10 +272,35 @@ function WGRIsCharacterIgnored(characterName)
         return false
     end
 
-    return WarboundGearRouterDB.ignoredCharacters[
-        string.lower(characterName)
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+
+    local stateIdentity =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(canonical)
+        or canonical
+
+    if WarboundGearRouterDB.ignoredCharacters[
+        string.lower(stateIdentity)
     ] == true
+    then
+        return true
+    end
+
+    local legacy =
+        WGRDataGetLegacyStateName
+        and WGRDataGetLegacyStateName(canonical)
+        or nil
+
+    return legacy ~= nil
+        and WarboundGearRouterDB.ignoredCharacters[
+            string.lower(legacy)
+        ] == true
+        or false
 end
+
 
 function WGRSetCharacterIgnored(characterName, ignored)
     InitializeDatabase()
@@ -202,14 +309,38 @@ function WGRSetCharacterIgnored(characterName, ignored)
         return
     end
 
-    local key = string.lower(characterName)
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+
+    local stateIdentity =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(canonical)
+        or canonical
+
+    local key = string.lower(stateIdentity)
+    local legacy =
+        WGRDataGetLegacyStateName
+        and WGRDataGetLegacyStateName(canonical)
+        or nil
 
     if ignored then
         WarboundGearRouterDB.ignoredCharacters[key] = true
+        -- A unique legacy short-name flag is safe to retire once the user
+        -- explicitly changes this character. Duplicate names use exact state
+        -- identity and never consume an ambiguous short-name flag.
+        if legacy and string.lower(legacy) ~= key then
+            WarboundGearRouterDB.ignoredCharacters[string.lower(legacy)] = nil
+        end
     else
         WarboundGearRouterDB.ignoredCharacters[key] = nil
+        if legacy then
+            WarboundGearRouterDB.ignoredCharacters[string.lower(legacy)] = nil
+        end
     end
 end
+
 
 
 WGRIsCharacterRemoved = function(characterName)
@@ -219,18 +350,42 @@ WGRIsCharacterRemoved = function(characterName)
         return false
     end
 
-    return
-        WarboundGearRouterDB.removedCharacters[
-            string.lower(characterName)
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+
+    local stateIdentity =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(canonical)
+        or canonical
+
+    if WarboundGearRouterDB.removedCharacters[
+        string.lower(stateIdentity)
+    ] ~= nil
+    then
+        return true
+    end
+
+    local legacy =
+        WGRDataGetLegacyStateName
+        and WGRDataGetLegacyStateName(canonical)
+        or nil
+
+    return legacy ~= nil
+        and WarboundGearRouterDB.removedCharacters[
+            string.lower(legacy)
         ] ~= nil
+        or false
 end
+
 
 function WGRGetRemovedCharacters()
     InitializeDatabase()
 
     local removed = {}
 
-    for _, record
+    for stateKey, record
         in pairs(
             WarboundGearRouterDB.removedCharacters
         )
@@ -238,9 +393,16 @@ function WGRGetRemovedCharacters()
         if record
             and record.name
         then
+            local view = {}
+            if type(record) == "table" then
+                for key, value in pairs(record) do
+                    view[key] = value
+                end
+            end
+            view._stateKey = stateKey
             table.insert(
                 removed,
-                record
+                view
             )
         end
     end
@@ -278,40 +440,49 @@ function WGRRemoveCharacter(characterName)
         return false
     end
 
-    local key =
-        string.lower(
-            characterName
-        )
+    local canonicalName =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
 
-    if WarboundGearRouterDB.removedCharacters[key] then
-        return false
-    end
+    local stateIdentity =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(canonicalName)
+        or canonicalName
+
+    local stateKey = string.lower(stateIdentity)
+    local routingKey = string.lower(canonicalName)
+
+    local alreadyRemoved =
+        WGRIsCharacterRemoved(canonicalName)
 
     local priority =
         WarboundGearRouterDB.routingPriority
         or GetRoutingPriority()
 
+    -- Always purge the character from the active priority first, even if an
+    -- older/stale Removed record already exists.  This makes Remove idempotent
+    -- and self-heals the impossible Active + Removed state seen live in 0.73al.
     local previousIndex = nil
+    local removedFromPriority = false
+    previousIndex, removedFromPriority =
+        WGRRemoveIdentityFromPriorityList(
+            priority,
+            canonicalName
+        )
 
-    for index, name
-        in ipairs(priority)
-    do
-        if string.lower(name) == key then
-            previousIndex = index
-            table.remove(
-                priority,
-                index
-            )
-            break
-        end
+    if alreadyRemoved then
+        -- If the state already exists, the important work was reconciling the
+        -- active priority.  Do not overwrite its original previousIndex/time.
+        return removedFromPriority or true
     end
 
-    WarboundGearRouterDB.removedCharacters[key] = {
-        name = characterName,
+    WarboundGearRouterDB.removedCharacters[stateKey] = {
+        name = stateIdentity,
+        identity = stateIdentity,
         previousIndex = previousIndex,
         wasIgnored =
-            WarboundGearRouterDB.ignoredCharacters[key]
-            == true,
+            WGRIsCharacterIgnored(canonicalName),
         removedAt = time(),
     }
 
@@ -324,11 +495,11 @@ function WGRRemoveCharacter(characterName)
     -- Removed characters and their personal Bags/Bank are outside WBGR.
     -- Purge any cached held-gear snapshot immediately.
     if WarboundGearRouterDB.heldGearSnapshots then
-        WarboundGearRouterDB.heldGearSnapshots[key] = nil
+        WarboundGearRouterDB.heldGearSnapshots[routingKey] = nil
     end
 
     if WarboundGearRouterDB.mailGearTracking then
-        WarboundGearRouterDB.mailGearTracking[key] = nil
+        WarboundGearRouterDB.mailGearTracking[routingKey] = nil
     end
 
     if WGRNotifyGearSearchChanged then
@@ -336,15 +507,23 @@ function WGRRemoveCharacter(characterName)
     end
 
     if WarboundGearRouterDB.ownedWeaponComponents then
-        WarboundGearRouterDB.ownedWeaponComponents[key] = nil
+        WarboundGearRouterDB.ownedWeaponComponents[routingKey] = nil
     end
 
     if WarboundGearRouterDB.ownedTrinketComponents then
-        WarboundGearRouterDB.ownedTrinketComponents[key] = nil
+        WarboundGearRouterDB.ownedTrinketComponents[routingKey] = nil
     end
 
-    WarboundGearRouterDB.ignoredCharacters[key] =
+    WarboundGearRouterDB.ignoredCharacters[stateKey] =
         nil
+
+    local legacyIgnored =
+        WGRDataGetLegacyStateName
+        and WGRDataGetLegacyStateName(canonicalName)
+        or nil
+    if legacyIgnored then
+        WarboundGearRouterDB.ignoredCharacters[string.lower(legacyIgnored)] = nil
+    end
 
     if WarboundGearRouterDB.characterOverrides then
         -- Preserve character overrides while removed. They will become
@@ -354,7 +533,7 @@ function WGRRemoveCharacter(characterName)
     return true
 end
 
-function WGRRestoreRemovedCharacter(characterName)
+function WGRRestoreRemovedCharacter(characterName, explicitStateKey)
     InitializeDatabase()
 
     if not characterName
@@ -363,17 +542,66 @@ function WGRRestoreRemovedCharacter(characterName)
         return false
     end
 
-    local key =
-        string.lower(
-            characterName
-        )
+    local canonicalName =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+
+    local stateIdentity =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(canonicalName)
+        or canonicalName
+
+    local key = explicitStateKey
+        and string.lower(tostring(explicitStateKey))
+        or string.lower(stateIdentity)
 
     local record =
         WarboundGearRouterDB.removedCharacters[key]
+    local recordWasLegacy = false
+
+    -- Existing cross-realm test databases may contain a pre-identity bare-name
+    -- Removed record (for example "candavin") after the name became duplicated.
+    -- That record cannot be assigned safely to either realm. An explicit Restore
+    -- clears the legacy state without guessing, then normal discovery re-adds
+    -- the exact duplicate identities.
+    if record
+        and WGRDataIsAmbiguousLegacyName
+        and WGRDataIsAmbiguousLegacyName(
+            type(record) == "table" and (record.name or characterName) or characterName
+        )
+    then
+        WarboundGearRouterDB.removedCharacters[key] = nil
+        local priority = WarboundGearRouterDB.routingPriority or GetRoutingPriority()
+        WarboundGearRouterDB.routingPriority = WGRNormalizeRoutingPriority(priority)
+        return true
+    end
+
+    if not record and not explicitStateKey and WGRDataGetLegacyStateName then
+        local legacy = WGRDataGetLegacyStateName(canonicalName)
+        if legacy then
+            local legacyKey = string.lower(legacy)
+            record = WarboundGearRouterDB.removedCharacters[legacyKey]
+            if record then
+                recordWasLegacy = legacyKey ~= key
+                WarboundGearRouterDB.removedCharacters[legacyKey] = nil
+            end
+        end
+    end
 
     if not record then
         return false
     end
+
+    local restoreIdentity =
+        type(record) == "table"
+        and (record.identity or record.name)
+        or stateIdentity
+
+    local restoreName =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(restoreIdentity)
+        or canonicalName
 
     local priority =
         WarboundGearRouterDB.routingPriority
@@ -382,16 +610,18 @@ function WGRRestoreRemovedCharacter(characterName)
     for _, name
         in ipairs(priority)
     do
-        if string.lower(name) == key then
-            WarboundGearRouterDB.removedCharacters[key] =
-                nil
+        if WGRRoutingIdentityKey(name) == WGRRoutingIdentityKey(restoreName) then
+            -- The character is already active. Clear every legacy/canonical
+            -- Removed alias that resolves to this same character so the UI
+            -- cannot continue to show a second Removed copy.
+            WGRClearRemovedAliasesForIdentity(restoreName)
             return true
         end
     end
 
     local targetIndex =
         tonumber(
-            record.previousIndex
+            type(record) == "table" and record.previousIndex or nil
         )
         or (#priority + 1)
 
@@ -407,20 +637,27 @@ function WGRRestoreRemovedCharacter(characterName)
     table.insert(
         priority,
         targetIndex,
-        record.name
-        or characterName
+        recordWasLegacy
+            and canonicalName
+            or restoreName
+            or canonicalName
     )
 
-    if record.wasIgnored then
-        WarboundGearRouterDB.ignoredCharacters[key] =
-            true
+    if type(record) == "table" and record.wasIgnored then
+        local ignoredStateIdentity =
+            WGRDataGetStateIdentity
+            and WGRDataGetStateIdentity(restoreName)
+            or restoreName
+        WarboundGearRouterDB.ignoredCharacters[
+            string.lower(ignoredStateIdentity)
+        ] = true
     end
 
-    WarboundGearRouterDB.removedCharacters[key] =
-        nil
+    WGRClearRemovedAliasesForIdentity(restoreName)
 
     return true
 end
+
 
 function GetActiveRoutingPriority()
     local active = {}
@@ -493,7 +730,7 @@ local WGRRoutingPriorityInitialized =
 local WGRRoutingPriorityDiscoveryScheduled =
     false
 
-local function WGRRefreshRoutingPriorityDiscovery()
+function WGRRefreshRoutingPriorityDiscovery()
     InitializeDatabase()
 
     if not WarboundGearRouterDB.routingPriority
@@ -907,16 +1144,18 @@ function PrintSpecs()
         local level = nil
 
         if character
-            and DataStore.GetCharacterLevel
+            and WGRDataProviderHas("GetCharacterLevel")
         then
             level =
-                DataStore:GetCharacterLevel(character)
+                WGRDataGetCharacterLevel(character)
         end
 
         local stored =
-            WarboundGearRouterDB.specs[
+            GetRememberedSpec
+            and GetRememberedSpec(
                 characterName
-            ]
+            )
+            or nil
 
         if stored then
             known = known + 1

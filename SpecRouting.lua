@@ -173,15 +173,18 @@ local function WGRRepairMatchingLiveWeaponBaselines(
         return 0
     end
 
-    local characterKey =
-        string.lower(
-            characterName
+    local baselines = nil
+    if WGRDataGetCharacterMapValue then
+        baselines = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines,
+            characterName,
+            true
         )
-
-    local baselines =
-        WarboundGearRouterDB.specWeaponBaselines[
-            characterKey
+    else
+        baselines = WarboundGearRouterDB.specWeaponBaselines[
+            string.lower(characterName)
         ]
+    end
 
     if type(baselines)
         ~= "table"
@@ -287,15 +290,14 @@ local function WGRSaveLiveWeaponBaselineForSpec(
         return false
     end
 
-    local baselineCharacterKey =
-        string.lower(
-            characterName
-        )
+    local baselineCharacterKey = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
-    local existingByCharacter =
-        WarboundGearRouterDB.specWeaponBaselines[
-            baselineCharacterKey
-        ]
+    local existingByCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[baselineCharacterKey]
 
     local existingBaseline =
         existingByCharacter
@@ -365,13 +367,13 @@ local function WGRSaveLiveWeaponBaselineForSpec(
         end
     end
 
-    WarboundGearRouterDB.specWeaponBaselines[
-        baselineCharacterKey
-    ] =
-        WarboundGearRouterDB.specWeaponBaselines[
-            baselineCharacterKey
-        ]
-        or {}
+    existingByCharacter = existingByCharacter or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, existingByCharacter)
+    else
+        WarboundGearRouterDB.specWeaponBaselines[baselineCharacterKey] = existingByCharacter
+    end
 
     local detectedConfig =
         WGRDetectWeaponConfigurationForSpec(
@@ -396,9 +398,7 @@ local function WGRSaveLiveWeaponBaselineForSpec(
         offHandLevel
     )
 
-    WarboundGearRouterDB.specWeaponBaselines[
-        baselineCharacterKey
-    ][tostring(specID)] = {
+    existingByCharacter[tostring(specID)] = {
         specID = specID,
         specName = specName,
         mainHandLevel = mainHandLevel,
@@ -425,10 +425,9 @@ end
 function WGRResetCurrentSpecWeaponBaseline(characterName, specID)
     InitializeDatabase()
 
-    local playerName = UnitName("player")
-    if not playerName
-        or not characterName
-        or string.lower(playerName) ~= string.lower(characterName)
+    if not characterName
+        or not (WGRDataIsCurrentCharacter
+            and WGRDataIsCurrentCharacter(characterName))
     then
         return false, "not_current_character"
     end
@@ -477,13 +476,31 @@ function WGRResetCurrentSpecWeaponBaseline(characterName, specID)
         offHand = nil
     end
 
-    local key = string.lower(characterName)
-    WarboundGearRouterDB.specWeaponBaselines[key] =
-        WarboundGearRouterDB.specWeaponBaselines[key] or {}
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
+    local byCharacter = nil
+    if WGRDataGetCharacterMapValue then
+        byCharacter = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines,
+            characterName,
+            true
+        )
+    end
+    byCharacter = byCharacter or WarboundGearRouterDB.specWeaponBaselines[key] or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines,
+            characterName,
+            byCharacter
+        )
+    else
+        WarboundGearRouterDB.specWeaponBaselines[key] = byCharacter
+    end
 
     -- Remove the stale record BEFORE rebuilding so inheritance cannot pull
     -- from the very baseline being reset.
-    WarboundGearRouterDB.specWeaponBaselines[key][tostring(specID)] = nil
+    byCharacter[tostring(specID)] = nil
 
     local rebuilt =
         WGRBuildResetWeaponBaseline
@@ -498,7 +515,7 @@ function WGRResetCurrentSpecWeaponBaseline(characterName, specID)
         or nil
 
     if rebuilt then
-        WarboundGearRouterDB.specWeaponBaselines[key][tostring(specID)] = rebuilt
+        byCharacter[tostring(specID)] = rebuilt
     end
 
     -- Reset is an explicit acknowledgement by the user that the currently
@@ -506,15 +523,59 @@ function WGRResetCurrentSpecWeaponBaseline(characterName, specID)
     -- keep nagging for initialization; routing can fill missing pieces later.
     WarboundGearRouterDB.acceptedIncompleteWeaponBaselines =
         WarboundGearRouterDB.acceptedIncompleteWeaponBaselines or {}
-    WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key] =
-        WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key] or {}
-    WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key][tostring(specID)] = true
+    local accepted = nil
+    if WGRDataGetCharacterMapValue then
+        accepted = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.acceptedIncompleteWeaponBaselines,
+            characterName,
+            true
+        )
+    end
+    accepted = accepted or WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key] or {}
+    accepted[tostring(specID)] = true
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.acceptedIncompleteWeaponBaselines,
+            characterName,
+            accepted
+        )
+    else
+        WarboundGearRouterDB.acceptedIncompleteWeaponBaselines[key] = accepted
+    end
 
     if WGRRefreshTodoPage then
         WGRRefreshTodoPage()
     end
 
     return true, rebuilt and rebuilt.weaponConfigState or "uninitialized", rebuilt
+end
+
+local function WGRRememberedSpecCanonicalKey(characterName)
+    if not characterName then return nil end
+
+    local canonical =
+        WGRDataGetStateIdentity
+        and WGRDataGetStateIdentity(characterName)
+        or (
+            WGRDataCanonicalizeRoutingIdentity
+            and WGRDataCanonicalizeRoutingIdentity(characterName)
+            or characterName
+        )
+
+    return canonical or characterName
+end
+
+local function WGRRememberedSpecLegacyKey(characterName)
+    if not characterName then return nil end
+
+    local canonical = WGRRememberedSpecCanonicalKey(characterName)
+    if not canonical then return nil end
+
+    if WGRDataGetLegacyStateName then
+        return WGRDataGetLegacyStateName(canonical)
+    end
+
+    return nil
 end
 
 function SaveCurrentSpec()
@@ -524,11 +585,23 @@ function SaveCurrentSpec()
         WGRRepairAllLegacyWeaponBaselineLevels()
     end
 
-    local characterName = UnitName("player")
+    local shortCharacterName = UnitName("player")
 
-    if not characterName then
+    if not shortCharacterName then
         return
     end
+
+    -- Remembered specialization state follows the same stable identity rule as
+    -- routing/state: every resolved character is stored as canonical Name-Realm.
+    -- Display and Blizzard addressing may shorten that identity later.
+    local characterName =
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or shortCharacterName
+
+    characterName =
+        WGRRememberedSpecCanonicalKey(characterName)
+        or characterName
 
     local level = UnitLevel("player")
 
@@ -561,6 +634,28 @@ function SaveCurrentSpec()
         updated = time(),
     }
 
+    -- Recovery-era canonical state maps used lowercase Name-Realm keys. Once a
+    -- character is observed live again, keep only the freshly written canonical
+    -- entry so stale case-only aliases cannot linger beside newer live data.
+    local lowerCanonicalSpecKey =
+        string.lower(tostring(characterName))
+    if lowerCanonicalSpecKey ~= tostring(characterName) then
+        WarboundGearRouterDB.specs[lowerCanonicalSpecKey] = nil
+    end
+
+    -- If this character previously used a safe legacy short-name key, remove
+    -- that alias now that the canonical record has been refreshed. Never clear
+    -- an ambiguous duplicate-name key here.
+    local legacySpecKey =
+        WGRRememberedSpecLegacyKey(characterName)
+
+    if legacySpecKey
+        and string.lower(tostring(legacySpecKey))
+            ~= string.lower(tostring(characterName))
+    then
+        WarboundGearRouterDB.specs[legacySpecKey] = nil
+    end
+
     -- Keep low-level spec memory separate from weapon-baseline capture.
     -- Baselines below 80 are often incomplete/temporary leveling setups
     -- and should not become Saved Setup references.
@@ -581,15 +676,14 @@ function SaveCurrentSpec()
         )
     end
 
-    local baselineKey =
-        string.lower(
-            characterName
-        )
+    local baselineKey = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
-    local existing =
-        WarboundGearRouterDB.specWeaponBaselines[
-            baselineKey
-        ]
+    local existing = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specWeaponBaselines, characterName, true)
+        or WarboundGearRouterDB.specWeaponBaselines[baselineKey]
 
     local hadInitialized =
         existing
@@ -609,26 +703,25 @@ function SaveCurrentSpec()
             classID
         )
 
-    WarboundGearRouterDB.todoSpecAttempts[
-        baselineKey
-    ] =
-        WarboundGearRouterDB.todoSpecAttempts[
-            baselineKey
-        ]
-        or {}
+    local attempts = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.todoSpecAttempts, characterName, true)
+        or WarboundGearRouterDB.todoSpecAttempts[baselineKey]
+    attempts = attempts or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.todoSpecAttempts, characterName, attempts)
+    else
+        WarboundGearRouterDB.todoSpecAttempts[baselineKey] = attempts
+    end
 
     if saved ~= true then
-        WarboundGearRouterDB.todoSpecAttempts[
-            baselineKey
-        ][
-            tostring(specInfo.id)
-        ] =
-            time()
+        attempts[tostring(specInfo.id)] = time()
     elseif not hadInitialized
         and WGRAddRecentActivity
     then
         WGRAddRecentActivity(
-            tostring(characterName)
+            tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
             .. " initialized "
             .. tostring(specInfo.name)
             .. ".",
@@ -684,9 +777,52 @@ end
 function GetRememberedSpec(characterName)
     InitializeDatabase()
 
-    return WarboundGearRouterDB.specs[
-        characterName
-    ]
+    if not characterName then
+        return nil
+    end
+
+    local canonical =
+        WGRRememberedSpecCanonicalKey(characterName)
+        or characterName
+
+    local canonicalLower =
+        string.lower(tostring(canonical))
+
+    local stored =
+        WarboundGearRouterDB.specs[canonical]
+        or WarboundGearRouterDB.specs[canonicalLower]
+
+    if stored then
+        return stored
+    end
+
+    -- Existing installations saved remembered specs under short character names.
+    -- When the native identity layer can prove that short name is unambiguous,
+    -- migrate it lazily to canonical Name-Realm so offline characters keep their
+    -- remembered spec without requiring another login. Duplicate bare names are
+    -- deliberately never guessed.
+    local legacy =
+        WGRRememberedSpecLegacyKey(canonical)
+
+    if legacy then
+        stored = WarboundGearRouterDB.specs[legacy]
+
+        if stored then
+            WarboundGearRouterDB.specs[canonical] = stored
+
+            if string.lower(tostring(legacy))
+                ~= string.lower(tostring(canonical))
+            then
+                WarboundGearRouterDB.specs[legacy] = nil
+            end
+
+            return stored
+        end
+    end
+
+    -- Pre-native/startup compatibility only. Once identity is authoritative,
+    -- resolved callers migrate through the canonical/legacy paths above.
+    return WarboundGearRouterDB.specs[characterName]
 end
 
 WGRSpecModeLabels = {
@@ -707,7 +843,20 @@ end
 function WGRGetCharacterOverride(characterName)
     InitializeDatabase()
     if not characterName then return nil end
-    return WarboundGearRouterDB.characterOverrides[string.lower(characterName)]
+
+    if WGRDataGetCharacterMapValue then
+        return WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.characterOverrides,
+            characterName,
+            true
+        )
+    end
+
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+    return WarboundGearRouterDB.characterOverrides[string.lower(canonical)]
 end
 
 function WGRGetEffectiveSpecMode(characterName)
@@ -743,9 +892,18 @@ end
 function WGRSetCharacterSpecMode(characterName, mode)
     InitializeDatabase()
     if not characterName then return end
-    local key = string.lower(characterName)
-    WarboundGearRouterDB.characterOverrides[key] = WarboundGearRouterDB.characterOverrides[key] or {}
-    local override = WarboundGearRouterDB.characterOverrides[key]
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
+    local override = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName, true)
+        or WarboundGearRouterDB.characterOverrides[key]
+    override = override or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName, override)
+    else
+        WarboundGearRouterDB.characterOverrides[key] = override
+    end
     if mode == "GLOBAL"
         or not mode
     then
@@ -762,7 +920,11 @@ function WGRSetCharacterSpecMode(characterName, mode)
             nil
     end
     if not next(override) then
-        WarboundGearRouterDB.characterOverrides[key] = nil
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName)
+        else
+            WarboundGearRouterDB.characterOverrides[key] = nil
+        end
     end
 
     if WGRRoutingConfigurationChanged then
@@ -810,10 +972,19 @@ function WGRGetCustomSpecs(characterName)
         return nil
     end
 
-    return
-        WarboundGearRouterDB.customSpecs[
-            string.lower(characterName)
-        ]
+    if WGRDataGetCharacterMapValue then
+        return WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.customSpecs,
+            characterName,
+            true
+        )
+    end
+
+    local canonical =
+        WGRDataCanonicalizeRoutingIdentity
+        and WGRDataCanonicalizeRoutingIdentity(characterName)
+        or characterName
+    return WarboundGearRouterDB.customSpecs[string.lower(canonical)]
 end
 
 function WGRSetCustomSpecEnabled(
@@ -829,29 +1000,35 @@ function WGRSetCustomSpecEnabled(
         return
     end
 
-    local key =
-        string.lower(characterName)
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
-    WarboundGearRouterDB.customSpecs[key] =
-        WarboundGearRouterDB.customSpecs[key]
-        or {}
+    local selected = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.customSpecs, characterName, true)
+        or WarboundGearRouterDB.customSpecs[key]
+    selected = selected or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(WarboundGearRouterDB.customSpecs, characterName, selected)
+    else
+        WarboundGearRouterDB.customSpecs[key] = selected
+    end
 
     if enabled then
-        WarboundGearRouterDB.customSpecs[key][
-            tostring(specID)
-        ] = true
+        selected[tostring(specID)] = true
     else
-        WarboundGearRouterDB.customSpecs[key][
-            tostring(specID)
-        ] = nil
+        selected[tostring(specID)] = nil
     end
 
     if not next(
-        WarboundGearRouterDB.customSpecs[key]
+        selected
     )
     then
-        WarboundGearRouterDB.customSpecs[key] =
-            nil
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(WarboundGearRouterDB.customSpecs, characterName)
+        else
+            WarboundGearRouterDB.customSpecs[key] = nil
+        end
     end
 
     if WGRRoutingConfigurationChanged then
@@ -950,17 +1127,19 @@ function WGRSetCharacterThreshold(
         return
     end
 
-    local key =
-        string.lower(
-            characterName
-        )
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
-    WarboundGearRouterDB.characterOverrides[key] =
-        WarboundGearRouterDB.characterOverrides[key]
-        or {}
-
-    local override =
-        WarboundGearRouterDB.characterOverrides[key]
+    local override = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName, true)
+        or WarboundGearRouterDB.characterOverrides[key]
+    override = override or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName, override)
+    else
+        WarboundGearRouterDB.characterOverrides[key] = override
+    end
 
     if threshold == nil
         or threshold == "GLOBAL"
@@ -986,8 +1165,11 @@ function WGRSetCharacterThreshold(
     end
 
     if not next(override) then
-        WarboundGearRouterDB.characterOverrides[key] =
-            nil
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(WarboundGearRouterDB.characterOverrides, characterName)
+        else
+            WarboundGearRouterDB.characterOverrides[key] = nil
+        end
     end
 end
 
@@ -1032,10 +1214,10 @@ function GetCharacterClassID(
     end
 
     if character
-        and DataStore.GetCharacterClass
+        and WGRDataProviderHas("GetCharacterClass")
     then
         local className =
-            DataStore:GetCharacterClass(character)
+            WGRDataGetCharacterClass(character)
 
         if className
             and WGRClassIDs[className]
@@ -1052,13 +1234,15 @@ function WGRGetDataStoreCurrentSpecID(
     character
 )
     local evalCache = WGRGetRoutingEvaluationCache and WGRGetRoutingEvaluationCache() or nil
-    local specCacheKey = characterName and string.lower(characterName) or nil
+    local specCacheKey = characterName and (
+        (WGRDataGetCanonicalCharacterKey and WGRDataGetCanonicalCharacterKey(characterName))
+        or string.lower(characterName)
+    ) or nil
     if evalCache and specCacheKey and evalCache.specs[specCacheKey] ~= nil then
         local cached = evalCache.specs[specCacheKey]
         return cached ~= false and cached or nil
     end
-    if not DataStore
-        or not DataStore.GetActiveSpecInfo
+    if not WGRDataProviderHas("GetActiveSpecInfo")
     then
         return nil
     end
@@ -1093,8 +1277,7 @@ function WGRGetDataStoreCurrentSpecID(
           specName,
           specIndex =
         pcall(
-            DataStore.GetActiveSpecInfo,
-            DataStore,
+            WGRDataGetActiveSpecInfo,
             character
         )
 

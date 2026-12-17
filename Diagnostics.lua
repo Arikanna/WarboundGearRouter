@@ -443,7 +443,7 @@ function WGRRunTrinketBaselineDiagnostic(
                 print(
                     "|cffff5555WBGR: Character not found: "
                     .. tostring(
-                        characterName
+                        WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName
                     )
                     .. "|r"
                 )
@@ -482,7 +482,7 @@ function WGRRunTrinketBaselineDiagnostic(
             print(
                 "Character: "
                 .. tostring(
-                    characterName
+                    WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName
                 )
                 .. " | Spec Mode: "
                 .. tostring(
@@ -1591,7 +1591,7 @@ local function WGRTestVerboseWeaponEligibility(
             if #acceptedSpecs > 0 then
                 print(
                     "|cff00ff00+|r "
-                    .. characterName
+                    .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                     .. ": "
                     .. table.concat(
                         acceptedSpecs,
@@ -1602,7 +1602,7 @@ local function WGRTestVerboseWeaponEligibility(
             elseif #rejectedSpecs > 0 then
                 print(
                     "|cff777777-|r "
-                    .. characterName
+                    .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
                     .. ": "
                     .. table.concat(
                         rejectedSpecs,
@@ -2094,24 +2094,24 @@ function PrintGear(characterName)
     if not character then
         print(
             "|cffff0000Character not found:|r "
-            .. tostring(characterName)
+            .. tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or characterName)
         )
 
         return
     end
 
     local name =
-        DataStore:GetCharacterName(
+        WGRDataGetCharacterName(
             character
         ) or characterName
 
     local level =
-        DataStore:GetCharacterLevel(
+        WGRDataGetCharacterLevel(
             character
         ) or "?"
 
     local class =
-        DataStore:GetCharacterClass(
+        WGRDataGetCharacterClass(
             character
         ) or "Unknown"
 
@@ -2121,7 +2121,7 @@ function PrintGear(characterName)
 
     print(string.format(
         "%s - %s - Level %s",
-        name,
+        WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(characterName) or name,
         class,
         tostring(level)
     ))

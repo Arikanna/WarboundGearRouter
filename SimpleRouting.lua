@@ -441,7 +441,7 @@ function RunEvaluation(
             then
                 print(string.format(
                     "|cff00ff00Recommended: %s +%d ilvl|r",
-                    tostring(result.name),
+                    tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(result.name) or result.name),
                     tonumber(result.upgrade) or 0
                 ))
 
@@ -456,7 +456,7 @@ function RunEvaluation(
             then
                 print(string.format(
                     "|cff00ff00Hold on: %s (Level %d)|r",
-                    tostring(result.name),
+                    tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(result.name) or result.name),
                     tonumber(result.level) or 0
                 ))
 
@@ -468,7 +468,7 @@ function RunEvaluation(
             then
                 print(string.format(
                     "|cffff8800Unable to safely recommend: %s has incomplete routing data.|r",
-                    tostring(result.name or "unknown character")
+                    tostring((result.name and WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(result.name)) or result.name or "unknown character")
                 ))
 
             else

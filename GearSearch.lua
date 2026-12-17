@@ -564,14 +564,20 @@ local function WGRGearSearchCollectRows()
             )
         )
         then
-            local snapshot =
-                WarboundGearRouterDB
-                and WarboundGearRouterDB.heldGearSnapshots
-                and WarboundGearRouterDB.heldGearSnapshots[
-                    string.lower(
-                        characterName
+            local snapshot = nil
+            if WarboundGearRouterDB and WarboundGearRouterDB.heldGearSnapshots then
+                if WGRDataGetCharacterMapValue then
+                    snapshot = WGRDataGetCharacterMapValue(
+                        WarboundGearRouterDB.heldGearSnapshots,
+                        characterName,
+                        true
                     )
-                ]
+                else
+                    snapshot = WarboundGearRouterDB.heldGearSnapshots[
+                        string.lower(characterName)
+                    ]
+                end
+            end
 
             if snapshot then
                 if snapshot.bags then
@@ -718,6 +724,19 @@ local function WGRGearSearchUniqueOptions(
 
     return options
 end
+
+local function WGRGearSearchCharacterOptions(rows)
+    local options = WGRGearSearchUniqueOptions(rows, "character")
+    for _, option in ipairs(options) do
+        if option[1] ~= "ALL" then
+            option[2] = WGRDataFormatCharacterDisplayName
+                and WGRDataFormatCharacterDisplayName(option[1])
+                or option[1]
+        end
+    end
+    return options
+end
+
 
 
 local function WGRGearSearchMatches(
@@ -998,34 +1017,13 @@ local function WGRGearSearchBuildTrackedDetailIndex()
     local index={}
     if not WGRGearSearchCleanupDetailEnabled() then return index end
     local saved=WGRStorageCleanupGetInventorySnapshots and WGRStorageCleanupGetInventorySnapshots()
-    -- Storage Cleanup intentionally excludes immediate upgrades from future-use
-    -- retention. Expanded Gather Gear / Gear Search details should still use
-    -- the normal router for a display-only explanation instead of claiming
-    -- those physical copies have no character assigned. Cache by exact link
-    -- for this one render only so equipping/routing changes are reflected on
-    -- the next refresh.
-    local recommendationLabelCache={}
-    local function ImmediateUpgradeLabel(link)
-        if type(link)~='string' or link=='' or not WGRBuildLoadedItemRecommendation then return nil end
-        local cached=recommendationLabelCache[link]
-        if cached~=nil then return cached or nil end
-        local recommendation,status=WGRBuildLoadedItemRecommendation(link)
-        local label
-        if status=='ready' and recommendation and recommendation.kind=='upgrade' then
-            local name=tostring(recommendation.name or '')
-            label=name~='' and ('Immediate upgrade: '..name) or 'Immediate upgrade'
-        end
-        recommendationLabelCache[link]=label or false
-        return label
-    end
+    -- Physical detail indexing is intentionally routing-free. Full routing
+    -- explanations are computed only for the exact rows the user expands.
     local function AddSection(owner,location,section)
         if type(section)~='table' then return end
         for _,item in ipairs(section.items or {}) do
             local detail=WGRGearSearchDetailRecord(item,owner,location)
             if detail then
-                if not detail.retentionReason then
-                    detail.immediateUpgradeReason=ImmediateUpgradeLabel(detail.itemLink)
-                end
                 local key=WGRGearSearchAggregateKey(detail)
                 index[key]=index[key] or {}
                 index[key][#index[key]+1]=detail
@@ -1036,8 +1034,11 @@ local function WGRGearSearchBuildTrackedDetailIndex()
         for _,character in pairs(saved.characters or {}) do
             if type(character)=='table' and type(character.name)=='string' then
                 local sections=character.sections or {}
-                AddSection(character.name,'BAG',sections.BAG)
-                AddSection(character.name,'PBK',sections.PBK)
+                local owner = WGRDataGetStoredCharacterIdentity
+                    and WGRDataGetStoredCharacterIdentity(character)
+                    or character.name
+                AddSection(owner,'BAG',sections.BAG)
+                AddSection(owner,'PBK',sections.PBK)
             end
         end
         AddSection('', 'WBK', saved.warbank)
@@ -1052,9 +1053,6 @@ local function WGRGearSearchBuildTrackedDetailIndex()
             for _,item in ipairs(entry.items or {}) do
                 local detail=WGRGearSearchDetailRecord(item,owner,'MAIL')
                 if detail then
-                    if not detail.retentionReason then
-                        detail.immediateUpgradeReason=ImmediateUpgradeLabel(detail.itemLink)
-                    end
                     local key=WGRGearSearchAggregateKey(detail)
                     index[key]=index[key] or {}
                     index[key][#index[key]+1]=detail
@@ -1113,7 +1111,19 @@ local function WGRGearSearchAddTrackedDetailRows(content,rowList,record,details,
         local reason=line:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
         reason:SetPoint('LEFT',line,'LEFT',410,0);reason:SetWidth(275);reason:SetJustifyH('LEFT')
         reason:SetTextColor(0.72,0.72,0.72)
-        reason:SetText(item.retentionReason or item.immediateUpgradeReason or 'No character assigned')
+        local displayReason=item.retentionReason
+        if not displayReason and WGRBuildLoadedItemRecommendation then
+            local recommendation,status=WGRBuildLoadedItemRecommendation(item.itemLink)
+            if status=='ready' and recommendation and recommendation.kind=='upgrade' then
+                local target=WGRDataFormatCharacterDisplayName
+                    and WGRDataFormatCharacterDisplayName(recommendation.name)
+                    or recommendation.name
+                displayReason=target and target~=''
+                    and ('Immediate upgrade: '..tostring(target))
+                    or 'Immediate upgrade'
+            end
+        end
+        reason:SetText(displayReason or 'No character assigned')
         local level=line:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
         level:SetPoint('RIGHT',line,'RIGHT',-34,0);level:SetWidth(90);level:SetJustifyH('RIGHT')
         level:SetText('ilvl '..tostring(item.itemLevel or '?'))
@@ -1335,13 +1345,19 @@ local function WGRGatherSourceRank(row, currentName, priorityIndex)
     if row.location == "WBK" then return 1 end
 
     local same = row.character ~= "" and currentName ~= ""
-        and string.lower(row.character) == string.lower(currentName)
+        and (
+            (WGRDataCharactersEqual and WGRDataCharactersEqual(row.character, currentName))
+            or (not WGRDataCharactersEqual and string.lower(row.character) == string.lower(currentName))
+        )
 
     if same and row.location == "MAIL" then return 2 end
     if same and row.location == "BAG" then return 3 end
     if same and row.location == "PBK" then return 4 end
 
-    local idx = priorityIndex[string.lower(tostring(row.character or ""))] or 999
+    local rowKey = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(row.character)
+        or string.lower(tostring(row.character or ""))
+    local idx = priorityIndex[rowKey] or 999
     local locRank = row.location == "MAIL" and 1 or (row.location == "BAG" and 2 or (row.location == "PBK" and 3 or 9))
     return 100 + (idx * 10) + locRank
 end
@@ -1403,6 +1419,8 @@ local function WGRCreateGatherGearPanel(frame, page)
     controls:SetSize(820,55)
 
     local allRows = {}
+    local rowsDirty = true
+    local detailIndexCache = nil
     local categoryDropdown,
           slotDropdown,
           primaryDropdown,
@@ -1439,7 +1457,7 @@ local function WGRCreateGatherGearPanel(frame, page)
     local function SlotOptions() return WGRGearSearchUniqueOptions(ValidRows("slot"),"slot") end
     local function PrimaryOptions() return WGRGearSearchUniqueOptions(ValidRows("primary"),"primary") end
     local function TypeOptions() return WGRGearSearchUniqueOptions(ValidRows("type"),"type") end
-    local function CharacterOptions() return WGRGearSearchUniqueOptions(ValidRows("character"),"character") end
+    local function CharacterOptions() return WGRGearSearchCharacterOptions(ValidRows("character")) end
     local function LocationOptions() return WGRGearSearchUniqueOptions(ValidRows("location"),"location") end
 
     local identityTitle = panel:CreateFontString(nil,"OVERLAY","GameFontNormal")
@@ -1488,7 +1506,9 @@ local function WGRCreateGatherGearPanel(frame, page)
     end
 
     local function CurrentContext()
-        local name=UnitName("player") or ""
+        local name=(WGRDataGetCurrentCharacterCanonicalIdentity
+            and WGRDataGetCurrentCharacterCanonicalIdentity())
+            or UnitName("player") or ""
         local character=FindCharacterByName and FindCharacterByName(name) or nil
         local classID=GetCharacterClassID and GetCharacterClassID(name,character) or nil
         return {
@@ -1505,17 +1525,24 @@ local function WGRCreateGatherGearPanel(frame, page)
     local function Render()
         ClearRows()
         local context=CurrentContext()
-        allRows={}
-        for _,row in ipairs(WGRGearSearchCollectRows()) do
-            if WGRGatherRowUsableByCurrent(row,context) then allRows[#allRows+1]=row end
+        if rowsDirty then
+            allRows={}
+            for _,row in ipairs(WGRGearSearchCollectRows()) do
+                if WGRGatherRowUsableByCurrent(row,context) then allRows[#allRows+1]=row end
+            end
+            detailIndexCache=nil
+            rowsDirty=false
         end
 
         local filtered={}
         for _,row in ipairs(allRows) do if Matches(row) then filtered[#filtered+1]=row end end
         filtered=WGRGearSearchAggregate(filtered)
         WGRGatherSortRows(filtered,context.name)
-        local detailIndex=WGRGearSearchBuildTrackedDetailIndex()
         local detailEnabled=WGRGearSearchCleanupDetailEnabled()
+        if detailEnabled and not detailIndexCache then
+            detailIndexCache=WGRGearSearchBuildTrackedDetailIndex()
+        end
+        local detailIndex=detailEnabled and (detailIndexCache or {}) or {}
 
         local specNames={}
         for _,specID in ipairs(context.specIDs or {}) do specNames[#specNames+1]=WGRSpecNamesByID and WGRSpecNamesByID[specID] or tostring(specID) end
@@ -1536,7 +1563,9 @@ local function WGRCreateGatherGearPanel(frame, page)
             local key=WGRGearSearchAggregateKey(record)
             local details=detailEnabled and detailIndex[key] or nil
             local expandable=details and #details>0
-            local values={record.category,record.slot,record.primary,record.type,record.character,record.location,tostring(record.quantity or 0)}
+            local values={record.category,record.slot,record.primary,record.type,
+                (WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(record.character) or record.character),
+                record.location,tostring(record.quantity or 0)}
             if expandable then
                 values[1]=(expandedRows[key] and '[-] ' or '[+] ')..tostring(values[1] or '')
             end
@@ -1604,8 +1633,20 @@ local function WGRCreateGatherGearPanel(frame, page)
         Render()
     end)
 
-    frame.WGRGatherGearRender=Render
-    return panel,Render
+    local function RefreshRows()
+        rowsDirty=true
+        Render()
+    end
+
+    -- Inventory/routing notifications refresh the underlying rows. Filter
+    -- changes and expand/collapse redraw the existing rows only.
+    frame.WGRGatherGearRender=RefreshRows
+    frame.WGRGatherGearInvalidate=function()
+        rowsDirty=true
+        detailIndexCache=nil
+    end
+    frame.WGRGatherGearNeedsRefresh=function() return rowsDirty end
+    return panel,RefreshRows
 end
 
 
@@ -1654,13 +1695,26 @@ local function WGRStorageCleanupScanContainer(result,bagID,location,passiveCache
     end
 end
 
+local function WGRStorageCleanupCurrentCharacterRemoved()
+    local current=(WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity())
+        or (UnitName and UnitName('player'))
+    return current and WGRIsCharacterRemoved
+        and WGRIsCharacterRemoved(current)==true or false
+end
+
 local function WGRStorageCleanupScanAccessible(passiveCache)
     local result={}
     local clock=passiveCache and WGRStorageCleanupClock() or nil
-    for bagID=0,4 do WGRStorageCleanupScanContainer(result,bagID,"BAG",passiveCache,clock) end
+    local removed=WGRStorageCleanupCurrentCharacterRemoved()
+    -- Removed means this character's LOCAL inventory is a terminal sink. The
+    -- shared WBK remains account-owned, so it is still scanned normally.
+    if not removed then
+        for bagID=0,4 do WGRStorageCleanupScanContainer(result,bagID,"BAG",passiveCache,clock) end
+    end
     local pbk=WGRGearFinderIsPersonalBankOpen and WGRGearFinderIsPersonalBankOpen() or false
     local wbk=WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen() or false
-    if pbk and Enum and Enum.BankType then
+    if not removed and pbk and Enum and Enum.BankType then
         for _,bagID in ipairs(WGRStorageCleanupBankTabIDs(Enum.BankType.Character)) do
             WGRStorageCleanupScanContainer(result,bagID,"PBK",passiveCache,clock)
         end
@@ -1749,6 +1803,233 @@ local function WGRStorageCleanupBinding(item)
     return "UNKNOWN"
 end
 
+-- Shared live binding lookup for To Do/cleanup surfaces that already have an
+-- exact container slot. Keep the implementation in one place so WBK DISPOSE
+-- reminders use the same binding evidence as Storage Cleanup itself.
+function WGRStorageCleanupGetLiveBinding(bagID,slotID)
+    return WGRStorageCleanupBinding({bagID=bagID,slotID=slotID})
+end
+
+-- v0.73w: WBK DISPOSE To Do uses a last-known exact snapshot. While the
+-- Warband Bank is open, rescan exact marked copies and replace the snapshot.
+-- After the WBK closes, keep the last verified groups until the bank is opened
+-- again and proves those copies are gone. This mirrors WBGR's conservative
+-- inaccessible-storage behavior without inventing/offline-scanning WBK state.
+local function WGRStorageCleanupCopyWarbandDisposeGroups(groups,liveObserved)
+    local result={}
+    for _,group in ipairs(type(groups)=='table' and groups or {}) do
+        local copy={
+            name=group.name,
+            binding=group.binding,
+            count=tonumber(group.count) or 0,
+            signature=group.signature,
+            guids={},
+            liveObserved=liveObserved and true or false,
+        }
+        for _,guid in ipairs(type(group.guids)=='table' and group.guids or {}) do
+            copy.guids[#copy.guids+1]=guid
+        end
+        result[#result+1]=copy
+    end
+    table.sort(result,function(a,b)
+        local an,bn=tostring(a.name),tostring(b.name)
+        if an~=bn then return an<bn end
+        return tostring(a.binding or '')<tostring(b.binding or '')
+    end)
+    return result
+end
+
+local function WGRStorageCleanupSavedWarbandDisposeTodoGroups()
+    local snapshot=WarboundGearRouterDB and WarboundGearRouterDB.todoDisposeWarbankSnapshot
+    if not snapshot or type(snapshot.groups)~='table' then return {} end
+    return WGRStorageCleanupCopyWarbandDisposeGroups(snapshot.groups,false)
+end
+
+-- v0.73dp: BANKFRAME_OPENED can fire before account-bank slots/tooltips are
+-- fully readable. During that short readiness window, never replace a known-
+-- good WBK DISPOSE Retrieve snapshot with a smaller/empty first-frame scan.
+-- A trailing refresh after the bank settles becomes authoritative.
+local WGRStorageCleanupWarbandTodoOpenSerial=0
+local WGRStorageCleanupWarbandTodoGraceUntil=0
+local WGRStorageCleanupWarbandTodoReducedSeenAt=0
+
+local function WGRStorageCleanupWarbandTodoClock()
+    return GetTime and GetTime() or 0
+end
+
+function WGRStorageCleanupNotifyWarbandTodoBankOpened()
+    WGRStorageCleanupWarbandTodoOpenSerial=WGRStorageCleanupWarbandTodoOpenSerial+1
+    local serial=WGRStorageCleanupWarbandTodoOpenSerial
+    WGRStorageCleanupWarbandTodoGraceUntil=WGRStorageCleanupWarbandTodoClock()+0.75
+    WGRStorageCleanupWarbandTodoReducedSeenAt=0
+    if not (C_Timer and C_Timer.After) then return end
+    for _,delay in ipairs({0.30,0.90}) do
+        C_Timer.After(delay,function()
+            if serial~=WGRStorageCleanupWarbandTodoOpenSerial then return end
+            if WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()
+                and WGRRefreshTodoPage then
+                WGRRefreshTodoPage()
+            end
+        end)
+    end
+end
+
+function WGRStorageCleanupNotifyWarbandTodoBankClosed()
+    WGRStorageCleanupWarbandTodoOpenSerial=WGRStorageCleanupWarbandTodoOpenSerial+1
+    WGRStorageCleanupWarbandTodoGraceUntil=0
+    WGRStorageCleanupWarbandTodoReducedSeenAt=0
+end
+
+local WGRStorageCleanupWarbandTodoRefreshSerial=0
+function WGRStorageCleanupScheduleWarbandTodoRefresh(delay)
+    WGRStorageCleanupWarbandTodoRefreshSerial=WGRStorageCleanupWarbandTodoRefreshSerial+1
+    local serial=WGRStorageCleanupWarbandTodoRefreshSerial
+    if not (C_Timer and C_Timer.After) then return end
+    C_Timer.After(delay or 0.35,function()
+        if serial~=WGRStorageCleanupWarbandTodoRefreshSerial then return end
+        if WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()
+            and WGRRefreshTodoPage then
+            WGRRefreshTodoPage()
+        end
+    end)
+end
+
+function WGRStorageCleanupWarbandDisposeTodoGroups()
+    local result={}
+    if not (WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled) then
+        return result
+    end
+    local wbkOpen=WGRGearFinderIsWarbandBankOpen and WGRGearFinderIsWarbandBankOpen()
+    if not wbkOpen then
+        return WGRStorageCleanupSavedWarbandDisposeTodoGroups()
+    end
+    if not (C_Bank and C_Bank.FetchPurchasedBankTabIDs and Enum and
+        Enum.BankType and Enum.BankType.Account~=nil and C_Container and
+        C_Container.GetContainerNumSlots and C_Container.GetContainerItemLink) then
+        return WGRStorageCleanupSavedWarbandDisposeTodoGroups()
+    end
+    local ok,tabs=pcall(C_Bank.FetchPurchasedBankTabIDs,Enum.BankType.Account)
+    if not ok or type(tabs)~='table' then
+        return WGRStorageCleanupSavedWarbandDisposeTodoGroups()
+    end
+    local settings=WGRStorageCleanupGetSettings()
+    local current=WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or (UnitName and UnitName('player') or nil)
+    local savedGroups=WGRStorageCleanupSavedWarbandDisposeTodoGroups()
+    local savedByGuid={}
+    local savedGuidCount=0
+    for _,savedGroup in ipairs(savedGroups) do
+        for _,guid in ipairs(type(savedGroup.guids)=='table' and savedGroup.guids or {}) do
+            if guid and not savedByGuid[guid] then
+                savedByGuid[guid]={binding=savedGroup.binding,name=savedGroup.name}
+                savedGuidCount=savedGuidCount+1
+            end
+        end
+    end
+    local groups={}
+    local markedSeenCount=0
+    local unresolvedMarkedCount=0
+    local function RecipientFor(binding)
+        local value=binding=='WARBAND' and settings.warboundRecipient or
+            (binding=='BOE' and settings.boeRecipient or nil)
+        if value=='CURRENT' then value=current end
+        if type(value)~='string' or value=='' then return nil end
+        return value
+    end
+    for _,bagID in ipairs(tabs) do
+        for slotID=1,(C_Container.GetContainerNumSlots(bagID) or 0) do
+            local link=C_Container.GetContainerItemLink(bagID,slotID)
+            if link and WGRStorageCleanupIsDisposeCopy and
+                WGRStorageCleanupIsDisposeCopy(bagID,slotID,link,'WARBAND_BANK') and
+                not (WGRItemIsIgnored and WGRItemIsIgnored(link)) then
+                markedSeenCount=markedSeenCount+1
+                local guid=WGRStorageCleanupGetPhysicalCopyGUID and
+                    WGRStorageCleanupGetPhysicalCopyGUID(bagID,slotID,link)
+                local binding=WGRStorageCleanupGetLiveBinding(bagID,slotID)
+                -- The tooltip may be temporarily UNKNOWN immediately after the
+                -- WBK opens. If this exact GUID was already verified, reuse its
+                -- last binding for this readiness pass instead of hiding it.
+                if binding=='UNKNOWN' and guid and savedByGuid[guid]
+                    and savedByGuid[guid].binding then
+                    binding=savedByGuid[guid].binding
+                end
+                if binding=='UNKNOWN' then unresolvedMarkedCount=unresolvedMarkedCount+1 end
+                local recipient=RecipientFor(binding)
+                if recipient then
+                    local key=string.lower(recipient)..'\031'..tostring(binding)
+                    local group=groups[key]
+                    if not group then
+                        group={name=recipient,binding=binding,count=0,guids={},records={}}
+                        groups[key]=group
+                    end
+                    group.count=group.count+1
+                    if guid then group.guids[#group.guids+1]=guid end
+                    group.records[#group.records+1]={
+                        source='WARBAND_BANK',location='WARBAND_BANK',
+                        bagID=bagID,slotID=slotID,itemLink=link,
+                        guid=guid,binding=binding,
+                    }
+                end
+            end
+        end
+    end
+    for _,group in pairs(groups) do
+        table.sort(group.guids)
+        local hash=5381
+        for _,guid in ipairs(group.guids) do
+            for i=1,#guid do hash=(hash*33+guid:byte(i))%2147483647 end
+            hash=(hash*33+124)%2147483647
+        end
+        group.signature=tostring(group.count)..'-'..tostring(hash)
+        group.liveObserved=true
+        result[#result+1]=group
+    end
+    table.sort(result,function(a,b)
+        local an,bn=tostring(a.name),tostring(b.name)
+        if an~=bn then return an<bn end
+        return tostring(a.binding or '')<tostring(b.binding or '')
+    end)
+
+    -- Do not let the first partial/tooltip-not-ready bank pass erase a known
+    -- good Retrieve reminder. The scheduled trailing pass after the readiness
+    -- grace window is allowed to prove that copies are actually gone.
+    local scanClock=WGRStorageCleanupWarbandTodoClock()
+    local inOpeningGrace=scanClock<
+        (tonumber(WGRStorageCleanupWarbandTodoGraceUntil) or 0)
+    if savedGuidCount==0 or markedSeenCount>=savedGuidCount then WGRStorageCleanupWarbandTodoReducedSeenAt=0 end
+    if #savedGroups>0 and (unresolvedMarkedCount>0 or
+        (inOpeningGrace and markedSeenCount<savedGuidCount)) then
+        if unresolvedMarkedCount>0 and not inOpeningGrace then
+            WGRStorageCleanupScheduleWarbandTodoRefresh(0.25)
+        end
+        return savedGroups
+    end
+    -- Even after the opening grace period, require a second settled reduced
+    -- pass before shrinking a previously verified GUID set. This costs only a
+    -- brief stale count after a real retrieval and prevents one late/partial
+    -- WBK read from recreating the first-frame disappearance for multi-item rows.
+    if #savedGroups>0 and savedGuidCount>0 and markedSeenCount<savedGuidCount then
+        local firstReduced=tonumber(WGRStorageCleanupWarbandTodoReducedSeenAt) or 0
+        if firstReduced<=0 then
+            WGRStorageCleanupWarbandTodoReducedSeenAt=scanClock
+            WGRStorageCleanupScheduleWarbandTodoRefresh(0.25)
+            return savedGroups
+        elseif scanClock-firstReduced<0.20 then
+            WGRStorageCleanupScheduleWarbandTodoRefresh(0.25)
+            return savedGroups
+        end
+    end
+
+    -- A settled, fully readable open-WBK scan is authoritative even when it
+    -- finds zero marked copies. Persist that exact result; do not clear merely
+    -- on close.
+    InitializeDatabase()
+    WarboundGearRouterDB.todoDisposeWarbankSnapshot={
+        groups=WGRStorageCleanupCopyWarbandDisposeGroups(result,false),
+        updated=(time and time()) or (GetServerTime and GetServerTime()) or 0,
+    }
+    return result
+end
+
 -- v0.68o: explicit disposal-mail candidates. Reuse the same live item
 -- binding check as the Cleanup audit, never infer type from an item link.
 -- Normal Mail Router and normal gear routing do not call this enumerator.
@@ -1786,6 +2067,8 @@ function WGRStorageCleanupNextDisposalMailGroup()
     for _,def in ipairs({{'WARBAND','warboundRecipient'},{'BOE','boeRecipient'}}) do
         local destination=settings[def[2]]
         if destination and destination~='CURRENT' and
+            (not WGRGearTransportAllowsMail or
+                WGRGearTransportAllowsMail(def[1],destination)) and
             #(WGRStorageCleanupDisposalMailCandidates(def[1]))>0 then
             return def[1],destination
         end
@@ -1856,7 +2139,7 @@ end
 local function WGRStorageCleanupCaptureObservedInventory()
     if not WGRStorageCleanupGetSettings or not WGRStorageCleanupGetSettings().enabled then return end
     -- Do not even scan inventory/tooltip details for Removed bank alts.
-    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player')) then return end
+    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player')) then return end
     if not WGRStorageCleanupSaveObservedInventorySnapshot then return end
     if not C_Container or not C_Container.GetContainerItemLink then return end
     local started=debugprofilestop and debugprofilestop() or nil
@@ -2059,14 +2342,14 @@ local WGRStorageCleanupSnapshotEventFrame=CreateFrame('Frame')
 local WGRStorageCleanupSnapshotUpdateSerial=0
 function WGRStorageCleanupScheduleObservedInventory(delay)
     if not WGRStorageCleanupGetSettings or not WGRStorageCleanupGetSettings().enabled then return end
-    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player')) then return end
+    if WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player')) then return end
     WGRStorageCleanupSnapshotUpdateSerial=WGRStorageCleanupSnapshotUpdateSerial+1
     local serial=WGRStorageCleanupSnapshotUpdateSerial
     if not C_Timer or not C_Timer.After then return end
     C_Timer.After(delay or 0.65,function()
         if serial~=WGRStorageCleanupSnapshotUpdateSerial then return end
         if WGRStorageCleanupGetSettings().enabled
-            and not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player'))) then
+            and not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player'))) then
             WGRStorageCleanupCaptureObservedInventory()
         end
     end)
@@ -2144,13 +2427,74 @@ local function WGRStorageCleanupWeaponCapacity(category,config)
     return 1
 end
 
+-- v0.73aq: One explicit Cleanup audit may touch the same exact item link many
+-- times: local classification, account verification, and duplicate physical
+-- copies. Routing that link through the mature engine repeatedly is wasted work
+-- as long as the roster/equipment state is frozen for this scan. Cache only
+-- stable READY/UNSUPPORTED results; a not-yet-loaded item is always retried.
+local function WGRStorageCleanupRecommendation(itemLink,cache)
+    if cache and itemLink then
+        local saved=cache[itemLink]
+        if saved then return saved.result,saved.status end
+    end
+    local result,status=WGRBuildLoadedItemRecommendation(itemLink)
+    if cache and itemLink and (status=='ready' or status=='unsupported') then
+        cache[itemLink]={result=result,status=status}
+    end
+    return result,status
+end
+
+-- v0.73dk: Storage Cleanup snapshots are the authoritative description of
+-- offline physical stock.  Do not require Blizzard's transient full item-info
+-- cache merely to recover static equipment metadata that WBGR either saved or
+-- can obtain synchronously through GetItemInfoInstant().  Full GetItemInfo() is
+-- enrichment-only for genuinely missing fields; failure there must not make an
+-- otherwise complete offline snapshot disappear from retention allocation.
+local function WGRStorageCleanupResolveStaticItemData(item)
+    if type(item)~='table' or not item.itemLink then return nil,nil,0 end
+    local equipLoc=item.cleanupEquipLoc or item.equipLoc
+    if equipLoc=='' then equipLoc=nil end
+    local subtype=item.itemSubType or item.subtype
+    if subtype=='' then subtype=nil end
+    local minimum=tonumber(item.minLevel)
+    if minimum==nil then minimum=tonumber(item.requiredLevel) end
+
+    local instant=GetInstantItemInfo and GetInstantItemInfo(item.itemLink) or nil
+    if instant then
+        if not equipLoc or equipLoc=='' then equipLoc=instant.equipLoc end
+        if not subtype or subtype=='' then subtype=instant.itemSubType end
+        item.itemClassID=item.itemClassID or instant.classID
+        item.itemSubclassID=item.itemSubclassID or instant.subclassID
+    end
+
+    -- Backward-compatible enrichment for old snapshots missing one of these
+    -- values.  Never make successful full-cache resolution a prerequisite.
+    if ((not equipLoc or equipLoc=='') or (not subtype or subtype=='') or minimum==nil)
+        and C_Item and type(C_Item.GetItemInfo)=='function' then
+        local _,_,_,_,loadedMinimum,_,loadedSubtype,_,loadedEquipLoc=
+            C_Item.GetItemInfo(item.itemLink)
+        if not equipLoc or equipLoc=='' then equipLoc=loadedEquipLoc end
+        if not subtype or subtype=='' then subtype=loadedSubtype end
+        if minimum==nil then minimum=tonumber(loadedMinimum) end
+    end
+
+    if type(equipLoc)=='string' and equipLoc~='' then
+        item.cleanupEquipLoc=equipLoc
+        item.equipLoc=equipLoc
+    else
+        equipLoc=nil
+    end
+    if type(subtype)=='string' and subtype~='' then item.itemSubType=subtype end
+    item.minLevel=tonumber(minimum) or 0
+    return equipLoc,subtype,item.minLevel
+end
+
 -- Storage-only retention demand. The active routing roster determines order;
 -- max-level characters are handled by ordinary routing, not future retention.
 -- No new routing or spec rules are introduced here.
 local function WGRStorageCleanupDemand(item,cooperate)
-    local _,_,_,_,minimum,_,subtype,_,equipLoc=C_Item.GetItemInfo(item.itemLink)
+    local equipLoc,subtype=WGRStorageCleanupResolveStaticItemData(item)
     if not equipLoc then return nil,'Item data unavailable' end
-    item.minLevel=tonumber(minimum) or 0
     local priority,slotIDs,category,groupKey,label,isWeapon,isTrinket
     local defaultCapacity=1
     if WGRArmorEquipSlots and WGRArmorEquipSlots[equipLoc] then
@@ -2167,12 +2511,26 @@ local function WGRStorageCleanupDemand(item,cooperate)
         defaultCapacity=(isTrinket or equipLoc=='INVTYPE_FINGER') and 2 or 1
     elseif (IsSupportedWeapon and IsSupportedWeapon(item.itemLink))
         or (WGROffhandEquipLocs and WGROffhandEquipLocs[equipLoc]) then
-        local section
-        if WGRClassifyHeldGearItem then
-            section,category=WGRClassifyHeldGearItem(item.itemLink)
+        -- Saved holder snapshots already captured WBGR's weapon bucket while
+        -- the physical copy was observable. Reuse that persisted category so
+        -- offline allocation does not have to rediscover primary stats through
+        -- a later character's transient item cache.
+        local savedCategory=item.cleanupGroupLabel or item.category
+        if type(savedCategory)=='string' and (savedCategory=='Shields'
+            or savedCategory=='Off-Hands' or savedCategory=='Agility Daggers'
+            or savedCategory=='Warglaives' or savedCategory=='Ranged'
+            or savedCategory:find('1H ',1,true)==1
+            or savedCategory:find('2H ',1,true)==1) then
+            category=savedCategory
         end
-        if section~='Weapons' or not category
-            or category=='Other Weapons' or category:find('Other',1,true) then
+        if not category then
+            local section
+            if WGRClassifyHeldGearItem then
+                section,category=WGRClassifyHeldGearItem(item.itemLink)
+            end
+            if section~='Weapons' then category=nil end
+        end
+        if not category or category=='Other Weapons' or category:find('Other',1,true) then
             return nil,'Weapon stat/category needs review'
         end
         priority=GetActiveRoutingPriority and GetActiveRoutingPriority()
@@ -2199,6 +2557,18 @@ local function WGRStorageCleanupDemand(item,cooperate)
             local compatible=false
             local classID=GetCharacterClassID and GetCharacterClassID(name,character)
             local specIDs=WGRGetRoutingSpecIDs and WGRGetRoutingSpecIDs(name,character) or {}
+            -- v0.73ap: below level 10 a character legitimately has no chosen
+            -- specialization.  That is not missing WBGR state and must not
+            -- poison every spec-restricted storage item into NEEDS ATTENTION.
+            -- For future-retention analysis only, treat every class spec as a
+            -- possible future specialization.  Normal routing/spec-mode logic
+            -- remains unchanged everywhere else.
+            if #specIDs==0 and level<10 and classID and WGRClassSpecIDs and WGRClassSpecIDs[classID] then
+                specIDs={}
+                for _,futureSpecID in ipairs(WGRClassSpecIDs[classID]) do
+                    specIDs[#specIDs+1]=futureSpecID
+                end
+            end
             if #specIDs==0 and (isWeapon or isTrinket or specSet) then uncertain=true end
             local maxCapacity=1
             local matched={}
@@ -2330,7 +2700,8 @@ local function WGRStorageCleanupMergeRetentionDemand(group,d)
     end
 end
 
-local function WGRStorageCleanupAnalyze()
+local function WGRStorageCleanupAnalyze(recommendationCache,cooperate)
+    recommendationCache=recommendationCache or {}
     local items,pbk,wbk=WGRStorageCleanupScanAccessible()
     -- A full explicit holder view can safely retire old staged-DISPOSE GUIDs
     -- that no longer exist anywhere in this character's Bags/PBK/WBK. Do this
@@ -2341,13 +2712,45 @@ local function WGRStorageCleanupAnalyze()
     end
     local keep,surplus,review={},{},{}
     local groups={}
-    local current=UnitName("player") or "Current character"
+    -- v0.73as: exact duplicate armor/weapon links share the expensive
+    -- future-demand/spec/equipped-baseline calculation within one explicit
+    -- Cleanup scan. Rings/trinkets remain uncached because their pair /
+    -- Unique-Equipped evidence can be physical-copy specific.
+    local demandCache={}
+    local function DemandForLocalItem(item,equipLoc)
+        local cacheable=type(item)=='table' and item.itemLink
+            and equipLoc~='INVTYPE_FINGER' and equipLoc~='INVTYPE_TRINKET'
+        local cached=cacheable and demandCache[item.itemLink] or nil
+        if cached then
+            item.minLevel=cached.minLevel
+            item.cleanupCandidates=cached.candidates
+            item.cleanupSpecCandidates=cached.specCandidates
+            item.cleanupGroupKey=cached.groupKey
+            item.cleanupGroupLabel=cached.groupLabel
+            item.cleanupCapacity=cached.capacity
+            return cached.demands,cached.reason
+        end
+        local demands,reason=WGRStorageCleanupDemand(item,cooperate)
+        if cacheable then
+            demandCache[item.itemLink]={
+                minLevel=item.minLevel,candidates=item.cleanupCandidates,
+                specCandidates=item.cleanupSpecCandidates,groupKey=item.cleanupGroupKey,
+                groupLabel=item.cleanupGroupLabel,capacity=item.cleanupCapacity,
+                demands=demands,reason=reason,
+            }
+        end
+        return demands,reason
+    end
+    local current=(WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity())
+        or UnitName("player") or "Current character"
     local rank={}
     for i,name in ipairs(GetActiveRoutingPriority and GetActiveRoutingPriority() or {}) do rank[name]=i end
     for _,item in ipairs(items) do
+        if cooperate then cooperate() end
         local recommendation,status=nil,'unavailable'
         if WGRBuildLoadedItemRecommendation then
-            recommendation,status=WGRBuildLoadedItemRecommendation(item.itemLink)
+            recommendation,status=WGRStorageCleanupRecommendation(item.itemLink,recommendationCache)
         end
         -- Markings belong to GUID-backed physical copies.  An explicitly
         -- disposed copy must leave the stock pool BEFORE allocating demand.
@@ -2357,8 +2760,9 @@ local function WGRStorageCleanupAnalyze()
         local markedDispose=override=='DISPOSE' and
             WGRStorageCleanupIsDisposeCopy and
             WGRStorageCleanupIsDisposeCopy(item.bagID,item.slotID,item.itemLink,item.source)
-        local name,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(item.itemLink)
-        item.itemName=name or tostring(item.itemLink)
+        local name=C_Item and C_Item.GetItemInfo and C_Item.GetItemInfo(item.itemLink) or nil
+        local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
+        item.itemName=name or item.itemName or tostring(item.itemLink)
         item.itemLevel=(GetItemLevel and GetItemLevel(item.itemLink)) or 0
         item.binding=WGRStorageCleanupBinding(item)
         item.recommendation=recommendation
@@ -2393,7 +2797,7 @@ local function WGRStorageCleanupAnalyze()
                 surplus[#surplus+1]=item
             end
         elseif recommendation and (recommendation.kind=='holder' or recommendation.kind=='future_upgrade') then
-            local demands,reason=WGRStorageCleanupDemand(item)
+            local demands,reason=DemandForLocalItem(item,equipLoc)
             if not demands then
                 item.cleanupReason=reason or 'Needs review'
                 if override=='KEEP' then
@@ -2434,6 +2838,7 @@ local function WGRStorageCleanupAnalyze()
         end
     end
     for _,group in pairs(groups) do
+        if cooperate then cooperate() end
         table.sort(group.demands,function(a,b)
             local ar,br=rank[a.name] or 999999,rank[b.name] or 999999
             if ar~=br then return ar<br end
@@ -2450,7 +2855,7 @@ local function WGRStorageCleanupAnalyze()
                 item.cleanupAssignedName=allocation and allocation.name or nil
                 keep[#keep+1]=item
             else
-                local _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(item.itemLink)
+                local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
                 if equipLoc=='INVTYPE_TRINKET' or item.cleanupUniqueKey then
                     -- An unallocated ring/trinket can be constrained by
                     -- cross-spec or Unique-Equipped ownership not visible
@@ -2493,16 +2898,63 @@ local function WGRStorageCleanupAnalyze()
     if WGRStorageCleanupPrimeObservedBaseline then
         WGRStorageCleanupPrimeObservedBaseline(items)
     end
-    return keep,surplus,review,#items,pbk,wbk,items
+    return keep,surplus,review,#items,pbk,wbk,items,demandCache
+end
+
+-- v0.73ar: explicit local Cleanup planning is CPU-heavy on large open banks.
+-- Run the exact same planner cooperatively so pressing Scan Inventory cannot
+-- monopolize one UI frame. Classification logic and final results are unchanged.
+function WGRStorageCleanupStartLocalAnalyzeAsync(recommendationCache,onDone,onError)
+    if not (coroutine and coroutine.create and coroutine.resume and
+        C_Timer and C_Timer.After) then return nil,'Cooperative local scan unavailable' end
+    local job={running=true,frames=0}
+    local wallStart=debugprofilestop and debugprofilestop() or nil
+    local co=coroutine.create(function()
+        local start=debugprofilestop and debugprofilestop() or nil
+        local iterations=0
+        local function cooperate()
+            iterations=iterations+1
+            if start and debugprofilestop then
+                if debugprofilestop()-start<5 then return end
+            elseif iterations%6~=0 then return end
+            coroutine.yield()
+            start=debugprofilestop and debugprofilestop() or nil
+        end
+        local keep,surplus,review,total,pbk,wbk,physical,demandCache=
+            WGRStorageCleanupAnalyze(recommendationCache,cooperate)
+        return {keep=keep,surplus=surplus,review=review,total=total,
+            pbk=pbk,wbk=wbk,physical=physical,demandCache=demandCache}
+    end)
+    local function resume()
+        if not job.running then return end
+        job.frames=job.frames+1
+        local ok,result=coroutine.resume(co)
+        if not ok then
+            job.running=false
+            if onError then onError(tostring(result)) end
+        elseif coroutine.status(co)=='dead' then
+            job.running=false
+            if wallStart and debugprofilestop and WGRPerfRecord then
+                WGRPerfRecord('cleanup_local_explicit',debugprofilestop()-wallStart,
+                    'frames='..tostring(job.frames))
+            end
+            if onDone then onDone(result) end
+        else
+            C_Timer.After(0,resume)
+        end
+    end
+    C_Timer.After(0,resume)
+    return job
 end
 
 -- v0.67t: exploratory ACCOUNT-WIDE retention comparison, entirely separate
 -- from the live local Cleanup audit and frozen-transfer mover. Saved records
 -- have no reliable live tooltip/unique-equipped identity, so rings/trinkets
 -- are REVIEW ONLY. No output from here authorizes a SURPLUS movement.
-function WGRStorageCleanupComputeAccountPreview()
-    local source=WGRStorageCleanupGetAccountSnapshotCandidates and WGRStorageCleanupGetAccountSnapshotCandidates()
+function WGRStorageCleanupComputeAccountPreview(cooperate)
+    local source=WGRStorageCleanupGetAccountSnapshotCandidates and WGRStorageCleanupGetAccountSnapshotCandidates(cooperate)
     local preview={owners={},possible=0,unresolved=0,reviewReasons={},source=source,groups=0,
+        retainedAssignments={},
         incomingOwners={},incomingCount=0,incomingTransferable=0,incomingNeedsVerification=0,
         hypotheticalSelected=0,hypotheticalUnselected=0,hypotheticalReview=0,
         hypotheticalDisplaced=0,incomingDetails={},crosscheckCandidates={}}
@@ -2511,6 +2963,7 @@ function WGRStorageCleanupComputeAccountPreview()
     -- proof of immediate upgrade/routing eligibility. Classify only their
     -- observation quality and transferable binding; never mark them SURPLUS.
     for _,item in ipairs(source.incoming or {}) do
+        if cooperate then cooperate() end
         local owner=tostring(item.cleanupOwner or 'Unknown')
         local summary=preview.incomingOwners[owner]
         if not summary then
@@ -2537,6 +2990,37 @@ function WGRStorageCleanupComputeAccountPreview()
     local blockedAccountGroups={}
     local rank={}
     for i,name in ipairs(GetActiveRoutingPriority and GetActiveRoutingPriority() or {}) do rank[name]=i end
+    -- v0.73dk: one explicit preview should not redo the full roster/spec demand
+    -- calculation for duplicate physical copies of the same non-pair item.
+    -- Rings/trinkets remain uncached because their Unique-Equipped/pair evidence
+    -- can be physical-copy specific.
+    local demandCache={}
+    local function DemandForPreviewItem(item)
+        local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
+        local cacheable=item and item.itemLink and equipLoc~='INVTYPE_FINGER'
+            and equipLoc~='INVTYPE_TRINKET'
+        local cached=cacheable and demandCache[item.itemLink] or nil
+        if cached then
+            item.minLevel=cached.minLevel
+            item.cleanupCandidates=cached.candidates
+            item.cleanupSpecCandidates=cached.specCandidates
+            item.cleanupGroupKey=cached.groupKey
+            item.cleanupGroupLabel=cached.groupLabel
+            item.cleanupCapacity=cached.capacity
+            item.cleanupUniqueKey=cached.uniqueKey
+            return cached.demands,cached.reason,equipLoc
+        end
+        local demands,reason=WGRStorageCleanupDemand(item,cooperate)
+        if cacheable then
+            demandCache[item.itemLink]={
+                minLevel=item.minLevel,candidates=item.cleanupCandidates,
+                specCandidates=item.cleanupSpecCandidates,groupKey=item.cleanupGroupKey,
+                groupLabel=item.cleanupGroupLabel,capacity=item.cleanupCapacity,
+                uniqueKey=item.cleanupUniqueKey,demands=demands,reason=reason,
+            }
+        end
+        return demands,reason,equipLoc
+    end
     local function unresolved(item,reason)
         -- Never promote a category to the cross-check lane while another
         -- observed copy in that category has unresolved eligibility.
@@ -2549,11 +3033,8 @@ function WGRStorageCleanupComputeAccountPreview()
         preview.owners[owner].unresolved=preview.owners[owner].unresolved+1
     end
     for _,item in ipairs(source.records or {}) do
-        local link=item.itemLink
-        local _,_,_,_,_,_,_,_,equipLoc
-        if type(link)=='string' and C_Item and C_Item.GetItemInfo then
-            _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(link)
-        end
+        if cooperate then cooperate() end
+        local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
         local reviewReason
         if item.cleanupScanStale then reviewReason='Stale/incomplete inventory observation'
         elseif item.itemLevel<=0 or not equipLoc then reviewReason='Item data unavailable'
@@ -2568,7 +3049,7 @@ function WGRStorageCleanupComputeAccountPreview()
             -- Reuse the SAME storage demand and spec/weapon eligibility code
             -- as the local audit. Never look up Unique-Equipped tooltip from
             -- an offline character's bag/slot (it could belong to someone else).
-            local demands,reason=WGRStorageCleanupDemand(item)
+            local demands,reason=DemandForPreviewItem(item)
             if not demands or #demands==0 or not item.cleanupGroupKey then
                 unresolved(item,not demands and (reason or 'Eligibility/spec data unresolved')
                     or 'No confirmed future-use demand')
@@ -2603,6 +3084,7 @@ function WGRStorageCleanupComputeAccountPreview()
     local baselineSelected={}
     local accountUnselected={}
     for _,group in pairs(byGroup) do
+        if cooperate then cooperate() end
         preview.groups=preview.groups+1
         table.sort(group.demands,function(a,b)
             local ar,br=rank[a.name] or 999999,rank[b.name] or 999999
@@ -2610,9 +3092,20 @@ function WGRStorageCleanupComputeAccountPreview()
             if a.name~=b.name then return tostring(a.name)<tostring(b.name) end
             return (a.specID or 0)<(b.specID or 0)
         end)
-        local reserved=WGRStorageCleanupPlanGroup(group.items,group.demands,group.capacity)
+        local reserved,assigned=WGRStorageCleanupPlanGroup(group.items,group.demands,group.capacity,cooperate)
         for _,item in ipairs(group.items) do
-            if reserved[item] then baselineSelected[item]=true end
+            if reserved[item] then
+                baselineSelected[item]=true
+                local target=assigned and assigned[item] or nil
+                preview.retainedAssignments[#preview.retainedAssignments+1]={
+                    owner=item.cleanupOwner,location=item.cleanupLocation,
+                    bagID=item.bagID,slotID=item.slotID,itemLink=item.itemLink,
+                    itemLevel=item.itemLevel,category=item.cleanupGroupLabel,
+                    target=target and target.name or nil,
+                    targetLevel=target and target.level or nil,
+                    specID=target and target.specID or nil,
+                }
+            end
             if not reserved[item] then
                 local owner=tostring(item.cleanupOwner or 'Unknown')
                 preview.owners[owner]=preview.owners[owner] or {possible=0,unresolved=0,types={}}
@@ -2699,11 +3192,8 @@ function WGRStorageCleanupComputeAccountPreview()
             }
         end
         for _,item in ipairs(source.incoming) do
-            local link=item.itemLink
-            local equipLoc=nil
-            if type(link)=='string' and C_Item and C_Item.GetItemInfo then
-                _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(link)
-            end
+            if cooperate then cooperate() end
+            local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
             local reviewReason
             if item.cleanupScanStale then reviewReason='Stale, incomplete or unverified inventory observation'
             elseif (tonumber(item.itemLevel) or 0)<=0 or not equipLoc then
@@ -2716,7 +3206,7 @@ function WGRStorageCleanupComputeAccountPreview()
                 -- Never infer disposal or a future need from uncertain items.
                 mark(item,'REVIEW',reviewReason)
             else
-                local demands,reason=WGRStorageCleanupDemand(item)
+                local demands,reason=DemandForPreviewItem(item)
                 if not demands or #demands==0 or not item.cleanupGroupKey then
                     -- No confirmed future demand does not prove unneeded gear.
                     mark(item,'REVIEW',reason or 'No modeled future-demand match')
@@ -2753,13 +3243,14 @@ function WGRStorageCleanupComputeAccountPreview()
         if #pending>0 then
             local whatIfSelected,whatIfAssigned={},{}
             for _,group in pairs(hypothetical) do
+                if cooperate then cooperate() end
                 table.sort(group.demands,function(a,b)
                     local ar,br=rank[a.name] or 999999,rank[b.name] or 999999
                     if ar~=br then return ar<br end
                     if a.name~=b.name then return tostring(a.name)<tostring(b.name) end
                     return (a.specID or 0)<(b.specID or 0)
                 end)
-                local chosen,assigned=WGRStorageCleanupPlanGroup(group.items,group.demands,group.capacity)
+                local chosen,assigned=WGRStorageCleanupPlanGroup(group.items,group.demands,group.capacity,cooperate)
                 for item in pairs(chosen) do
                     whatIfSelected[item]=true
                     whatIfAssigned[item]=assigned and assigned[item] or nil
@@ -2801,16 +3292,167 @@ function WGRStorageCleanupComputeAccountPreview()
     return preview
 end
 
+-- v0.73dl: standalone WBGR must not rely on repeated manual Refresh presses to
+-- warm Blizzard's item cache.  The mature retention planner consults not only
+-- holder-stock links, but also saved equipped links while building character
+-- floors/spec/weapon eligibility.  Queue those links for Blizzard item-data
+-- loading first, then run the exact same account allocator.  This is a data-
+-- readiness repair only: no retention/routing rule changes and no parallel
+-- stock model.  Existing users benefit automatically from their saved links.
+local function WGRStorageCleanupCollectAccountPreviewLoadLinks()
+    local seen,links={},{}
+    local function Add(link)
+        if type(link)~='string' or link=='' or seen[link] then return end
+        seen[link]=true
+        links[#links+1]=link
+    end
+
+    local source=WGRStorageCleanupGetAccountSnapshotCandidates
+        and WGRStorageCleanupGetAccountSnapshotCandidates() or nil
+    for _,item in ipairs(source and source.records or {}) do Add(item.itemLink) end
+    for _,item in ipairs(source and source.incoming or {}) do Add(item.itemLink) end
+
+    -- Equipped comparison floors are the other major cold-cache dependency.
+    -- Read the existing native/provider links only; do not invent another
+    -- equipment database and do not require the owner character to be online.
+    for _,name in ipairs(GetActiveRoutingPriority and GetActiveRoutingPriority() or {}) do
+        local character=FindCharacterByName and FindCharacterByName(name) or nil
+        if character then
+            for slotID=1,19 do
+                Add(GetStoredItem and GetStoredItem(character,slotID) or nil)
+            end
+        end
+    end
+    return links
+end
+
+-- Account-wide preview uses the exact same calculation as the synchronous
+-- helper, but yields between chunks so hundreds of offline physical copies
+-- cannot monopolize one UI frame.  v0.73dl adds a cooperative item-data
+-- readiness phase before allocation so the *first completed preview* is not a
+-- partial cold-cache answer that changes after repeated Refresh presses.
+function WGRStorageCleanupStartAccountPreviewAsync(onDone,onError)
+    if not (coroutine and coroutine.create and coroutine.resume and
+        C_Timer and C_Timer.After) then return nil,'Cooperative account preview unavailable' end
+    local job={running=true,frames=0,cpuMs=0,preloadTotal=0,preloadPending=0,
+        preloadCompleted=0,preloadTimedOut=false}
+    local co
+
+    local function StartAllocator()
+        if not job.running then return end
+        co=coroutine.create(function()
+            local sliceStart=debugprofilestop and debugprofilestop() or nil
+            local iterations=0
+            local function cooperate()
+                iterations=iterations+1
+                if sliceStart and debugprofilestop then
+                    if debugprofilestop()-sliceStart<5 then return end
+                elseif iterations%8~=0 then return end
+                coroutine.yield()
+                sliceStart=debugprofilestop and debugprofilestop() or nil
+            end
+            return WGRStorageCleanupComputeAccountPreview(cooperate)
+        end)
+
+        local function resume()
+            if not job.running then return end
+            job.frames=job.frames+1
+            local frameStart=debugprofilestop and debugprofilestop() or nil
+            local ok,result=coroutine.resume(co)
+            if frameStart and debugprofilestop then
+                job.cpuMs=job.cpuMs+(debugprofilestop()-frameStart)
+            end
+            if not ok then
+                job.running=false
+                if onError then onError(tostring(result),job) end
+            elseif coroutine.status(co)=='dead' then
+                job.running=false
+                if WGRPerfRecord then
+                    WGRPerfRecord('cleanup_account_preview',job.cpuMs,
+                        'frames='..tostring(job.frames)..
+                        ' preload='..tostring(job.preloadCompleted)..'/'..tostring(job.preloadTotal)..
+                        (job.preloadTimedOut and ' timeout' or ''))
+                end
+                if onDone then onDone(result,job) end
+            else
+                C_Timer.After(0,resume)
+            end
+        end
+        C_Timer.After(0,resume)
+    end
+
+    local links=WGRStorageCleanupCollectAccountPreviewLoadLinks()
+    job.preloadTotal=#links
+    if #links==0 or not Item or not Item.CreateFromItemLink then
+        StartAllocator()
+        return job
+    end
+
+    -- Queue in small batches so requesting several hundred historical links is
+    -- itself frame-friendly. ContinueOnItemLoad is safe for already-cached
+    -- items (callback fires immediately/soon) and actively loads cold links.
+    local nextIndex=1
+    local loaders={}
+    local queueFinished=false
+    local waitStarted=nil
+    local function CheckReady()
+        if not job.running then return end
+        if queueFinished and job.preloadPending<=0 then
+            StartAllocator()
+            return
+        end
+        if queueFinished then
+            waitStarted=waitStarted or (GetTime and GetTime() or 0)
+            local now=GetTime and GetTime() or waitStarted
+            if now-waitStarted>=4.0 then
+                -- Fail closed in the allocator if Blizzard truly cannot load a
+                -- link; do not require the user to hammer Refresh indefinitely.
+                job.preloadTimedOut=true
+                StartAllocator()
+                return
+            end
+        end
+        C_Timer.After(0.05,CheckReady)
+    end
+    local function QueueBatch()
+        if not job.running then return end
+        local last=math.min(nextIndex+39,#links)
+        for i=nextIndex,last do
+            local link=links[i]
+            local obj=Item:CreateFromItemLink(link)
+            if obj and obj.ContinueOnItemLoad then
+                job.preloadPending=job.preloadPending+1
+                loaders[#loaders+1]=obj
+                obj:ContinueOnItemLoad(function()
+                    if job.preloadPending>0 then job.preloadPending=job.preloadPending-1 end
+                    job.preloadCompleted=job.preloadCompleted+1
+                end)
+            elseif C_Item and C_Item.RequestLoadItemDataByID
+                and C_Item.GetItemInfoInstant then
+                local itemID=C_Item.GetItemInfoInstant(link)
+                if itemID then C_Item.RequestLoadItemDataByID(itemID) end
+            end
+        end
+        nextIndex=last+1
+        if nextIndex<=#links then
+            C_Timer.After(0,QueueBatch)
+        else
+            queueFinished=true
+        end
+    end
+    C_Timer.After(0,QueueBatch)
+    C_Timer.After(0.05,CheckReady)
+    return job
+end
+
 -- v0.68h: Cheap category screen for the manual To Do check. It must use
 -- EXACTLY the same grouping rules as WGRStorageCleanupDemand below. A
 -- nil answer means the item is not cheap to classify: fall back to the full
 -- demand calculation, preserving the old conservative uncertainty handling.
 -- No saved-data mutation, no precomputed cross-session classification.
 local function WGRStorageCleanupQuickGroupKey(item)
-    if not item or not item.itemLink or not C_Item or not C_Item.GetItemInfo then
-        return nil
-    end
-    local _,_,_,_,_,_,subtype,_,equipLoc=C_Item.GetItemInfo(item.itemLink)
+    if not item or not item.itemLink then return nil end
+    local equipLoc,subtype=WGRStorageCleanupResolveStaticItemData(item)
     if not equipLoc then return nil end
     if WGRArmorEquipSlots and WGRArmorEquipSlots[equipLoc] then
         return 'ARMOR:'..tostring(WGRArmorEquipSlots[equipLoc])..':'..tostring(subtype)
@@ -2844,14 +3486,16 @@ end
 -- outgoing records. We revalidate their current normal route separately.
 function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
     options=options or {}
+    local recommendationCache=options.recommendationCache or {}
     local answer={checked=0,possible={},verifiedPossible={},retained={},uncertain={},provisional=false,
         sourceCount=0,blocked=0,stockSkipped=0,stockDemandChecks=0,
         stockDemandReused=0,evidence={},trinketEvidence={}}
     if not (WGRStorageCleanupGetSettings and WGRStorageCleanupGetSettings().enabled) then
         answer.error='Storage Cleanup is OFF';return answer
     end
-    local source=WGRStorageCleanupGetAccountSnapshotCandidates and
-        WGRStorageCleanupGetAccountSnapshotCandidates()
+    local source=options.sourceSnapshot or
+        (WGRStorageCleanupGetAccountSnapshotCandidates and
+            WGRStorageCleanupGetAccountSnapshotCandidates())
     if not source or source.unavailable then
         answer.error='Account inventory snapshots unavailable';return answer
     end
@@ -2871,7 +3515,9 @@ function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
         end
     end
     local eligible={}
-    local currentOwner=(type(UnitName)=='function' and UnitName('player')) or ''
+    local currentOwner=(WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity())
+        or ((type(UnitName)=='function' and UnitName('player')) or '')
     -- A holder's already-stored inventory does not require a new outgoing
     -- holder recommendation. It is PHYSICAL retained supply, not new mail.
     -- Only live-accessible copies may be classified in this mode.
@@ -2887,7 +3533,7 @@ function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
             WGRStorageCleanupGetCopyMark(candidate.bagID,candidate.slotID,candidate.itemLink,candidate.source)
         end
         local link=candidate.itemLink
-        local recommendation,status=WGRBuildLoadedItemRecommendation(link)
+        local recommendation,status=WGRStorageCleanupRecommendation(link,recommendationCache)
         local validSource=candidate.source=='BAGS' or candidate.source=='PERSONAL_BANK'
             or (options.liveWarbank and candidate.source=='WARBAND_BANK')
         local trueHolder=status=='ready' and recommendation
@@ -2909,12 +3555,12 @@ function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
                 reason=heldMode and 'Stored copy needs verified identity or routing eligibility'
                     or 'Item moved or normal routing is not strictly holder-bound'}
         else
-            local _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(link)
             local item={itemLink=link,itemLevel=tonumber(GetItemLevel(link)) or 0,
                 bagID=candidate.bagID,slotID=candidate.slotID,
                 cleanupOwner=candidate.source=='WARBAND_BANK' and 'Shared Warbank' or currentOwner,
                 cleanupLocation=candidate.source=='BAGS' and 'BAG'
                     or (candidate.source=='WARBAND_BANK' and 'WBK' or 'PBK')}
+            local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
             -- Trinkets may now receive positive KEEP proof, but are never
             -- authorized as SURPLUS by this first-stage change.
             do
@@ -2960,7 +3606,7 @@ function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
     -- facts (rings/trinkets, whose tooltip can be physical-slot-specific, are
     -- intentionally excluded above). Each PHYSICAL COPY remains independent
     -- in the allocator: this caches computations, NEVER stock quantities.
-    local stockDemandCache={}
+    local stockDemandCache=options.stockDemandCache or {}
     -- Saved bank snapshots lack physical GUIDs. Reserve at most one saved
     -- matching copy per current GUID-keyed DISPOSE mark, instead of excluding
     -- ALL same-link copies. Never use a stale mark as proof of disposal.
@@ -2972,14 +3618,16 @@ function WGRStorageCleanupCheckHolderBoundOnDemand(candidates,cooperate,options)
         -- count its now-departed copy as additional trusted holder supply.
         if not ((options.liveWarbank and stock.cleanupLocation=='WBK')
             or (options.livePersonal and
-                tostring(stock.cleanupOwner):lower()==tostring(currentOwner):lower()
+                ((WGRDataCharactersEqual and WGRDataCharactersEqual(stock.cleanupOwner,currentOwner))
+                    or (not WGRDataCharactersEqual and
+                        tostring(stock.cleanupOwner):lower()==tostring(currentOwner):lower()))
                 and (stock.cleanupLocation=='BAG'
                     or (options.livePersonalBank and stock.cleanupLocation=='PBK')))) then
         local quickKey=WGRStorageCleanupQuickGroupKey(stock)
         if quickKey and not groups[quickKey] then
             answer.stockSkipped=answer.stockSkipped+1
         else
-            local _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(stock.itemLink)
+            local equipLoc=WGRStorageCleanupResolveStaticItemData(stock)
             -- v0.72y: Include verified offline holder trinkets in the
             -- holder-bound allocation. Previously ALL offline trinkets were
             -- skipped, so a different character saw only WBK trinkets and
@@ -3403,9 +4051,10 @@ end
 -- authorize cleanup, change routing, or mutate allocation inputs. Rings and
 -- trinkets intentionally stay on their existing live-scanned explanation path
 -- because offline pair/Unique-Equipped evidence remains conservative.
-local function WGRStorageCleanupBuildAccountRetentionDisplayDetails(cooperate)
-    local source=WGRStorageCleanupGetAccountSnapshotCandidates and
-        WGRStorageCleanupGetAccountSnapshotCandidates()
+local function WGRStorageCleanupBuildAccountRetentionDisplayDetails(cooperate,sourceSnapshot)
+    local source=sourceSnapshot or
+        (WGRStorageCleanupGetAccountSnapshotCandidates and
+            WGRStorageCleanupGetAccountSnapshotCandidates())
     if not source or source.unavailable then return {} end
     local details,groups={},{}
     local demandCache={}
@@ -3423,12 +4072,7 @@ local function WGRStorageCleanupBuildAccountRetentionDisplayDetails(cooperate)
         -- Do not require the offline item to still be in the live item cache, and
         -- do not discard a valid historical row merely because its tooltip-derived
         -- binding label was UNKNOWN when the snapshot was written.
-        local equipLoc=item.equipLoc or item.cleanupEquipLoc
-        if (not equipLoc or equipLoc=='') and link and C_Item and C_Item.GetItemInfo then
-            local _name,_link,_quality,_ilvl,_minimum,_class,_subtype,_stack
-            _name,_link,_quality,_ilvl,_minimum,_class,_subtype,_stack,equipLoc=
-                C_Item.GetItemInfo(link)
-        end
+        local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
         -- v0.71g: The display-only pass can also carry positive ring/trinket
         -- KEEP assignments. It never authorizes disposal: if pair/Unique-Equipped
         -- facts cannot be resolved from the saved item link, leave the prior
@@ -3559,7 +4203,12 @@ end
 -- copy to actionable SURPLUS. WBK uses a separate baseline allocation from
 -- current-character incoming BAG/PBK gear: unreceived incoming stock cannot
 -- displace a holder's confirmed equipment.
-function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
+function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate,recommendationCache,sourceSnapshot,stockDemandCache,includeRetentionDetails)
+    recommendationCache=recommendationCache or {}
+    sourceSnapshot=sourceSnapshot or
+        (WGRStorageCleanupGetAccountSnapshotCandidates and
+            WGRStorageCleanupGetAccountSnapshotCandidates())
+    stockDemandCache=stockDemandCache or {}
     -- Diagnostic is rebuilt by explicit account scan; never persisted.
     WGRStorageCleanupDiagnosticTrace={}
     local result={possible={},verifiedPossible={},retained={},uncertain={},checked=0,
@@ -3568,7 +4217,9 @@ function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
     local liveBank,livePersonal,liveStored={},{},{}
     local eligible,protected,excluded={},{},{}
     local seen={}
-    local currentName=UnitName and UnitName('player') or ''
+    local currentName=(WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity())
+        or (UnitName and UnitName('player') or '')
     local character=FindCharacterByName and FindCharacterByName(currentName)
     local level=character and WGRGetCharacterLevel and tonumber(WGRGetCharacterLevel(character))
     local holderCharacter=level and level>0 and level<(tonumber(WGR_MAX_LEVEL) or 90)
@@ -3584,7 +4235,7 @@ function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
             local link=item.itemLink
             local mode=WGRStorageCleanupGetCopyMark and
                 WGRStorageCleanupGetCopyMark(item.bagID,item.slotID,link,item.source)
-            local recommendation,status=WGRBuildLoadedItemRecommendation(link)
+            local recommendation,status=WGRStorageCleanupRecommendation(link,recommendationCache)
             local guid=WGRStorageCleanupGetPhysicalCopyGUID and
                 WGRStorageCleanupGetPhysicalCopyGUID(item.bagID,item.slotID,link)
             local holder=status=='ready' and recommendation
@@ -3654,9 +4305,10 @@ function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
     end
     local function check(copies,held)
         if #copies==0 then return end
-        local opts={liveWarbank=bankOpen,liveWarbankItems=bankOpen and liveBank or {},
+        local opts={liveWarbank=bankOpen,liveWarbandItems=bankOpen and liveBank or {},
             liveEligible=eligible,liveProtected=protected,liveExcluded=excluded,
-            existingHolderStock=held}
+            existingHolderStock=held,recommendationCache=recommendationCache,
+            sourceSnapshot=sourceSnapshot,stockDemandCache=stockDemandCache}
         if held then
             -- Replace this holder's actual observed BAG and opened PBK
             -- snapshots. Do not double count stale copies while another
@@ -3683,14 +4335,17 @@ function WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
     -- v0.71e: same explicit frame-sliced account job also refreshes
     -- presentation reasons for saved holder/WBK stock. No routing or cleanup
     -- decision consumes this field.
-    result.retentionDetails=WGRStorageCleanupBuildAccountRetentionDisplayDetails(cooperate)
+    if includeRetentionDetails~=false then
+        result.retentionDetails=WGRStorageCleanupBuildAccountRetentionDisplayDetails(
+            cooperate,sourceSnapshot)
+    end
     return result
 end
 
 -- Run the main Storage Cleanup account-wide proof cooperatively, not inside
 -- inventory events or synchronous UI builds. The UI validates the input
 -- physical GUID/slot snapshot again before using the result.
-function WGRStorageCleanupStartAccountCheckAsync(items,onDone,onError)
+function WGRStorageCleanupStartAccountCheckAsync(items,onDone,onError,recommendationCache,sourceSnapshot,stockDemandCache,includeRetentionDetails)
     if not (coroutine and coroutine.create and coroutine.resume and
         C_Timer and C_Timer.After) then return nil,'Cooperative check unavailable' end
     local job={running=true,frames=0}
@@ -3705,7 +4360,8 @@ function WGRStorageCleanupStartAccountCheckAsync(items,onDone,onError)
             coroutine.yield()
             start=debugprofilestop and debugprofilestop() or nil
         end
-        return WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate)
+        return WGRStorageCleanupCheckAccessibleAccountWide(items,cooperate,recommendationCache,
+            sourceSnapshot,stockDemandCache,includeRetentionDetails)
     end)
     local function resume()
         if not job.running then return end
@@ -4107,7 +4763,8 @@ function WGRStorageCleanupCrossCheckAccountSurplus(preview,currentName,surplus,k
     local candidates={}
     for _,item in ipairs(preview and preview.crosscheckCandidates or {}) do
         local location=item.location
-        if location=='WBK' or (item.owner==currentName
+        if location=='WBK' or (((WGRDataCharactersEqual and WGRDataCharactersEqual(item.owner,currentName))
+                or (not WGRDataCharactersEqual and item.owner==currentName))
             and (location=='BAG' or location=='PBK')) then
             local key=tostring(item.owner)..'|'..tostring(location)..'|'..
                 tostring(item.bagID)..'|'..tostring(item.slotID)..'|'..tostring(item.itemLink)
@@ -4442,12 +5099,16 @@ local function WGRCreateStorageCleanupPanel(frame,page)
     -- they must never invoke the planner again on expand/collapse.
     local showIncomingDetails=false
     local expandedIncomingItems={}
+    local showRetainedAssignments=false
     -- The read-only account report is expensive (many roster/spec/gear checks).
     -- Keep it STATIC while expanded. Live account-wide recalculation cost
     -- ~169 ms on a 47-character roster: do NOT rerun on bag events. Re-open,
     -- explicit Scan Inventory, or Refresh Preview to calculate again.
     local accountPreviewCache=nil
     local accountPreviewRevision=-1
+    local accountPreviewChecking=false
+    local accountPreviewError=nil
+    local accountPreviewJob=nil
     local lastLocalAuditMs=0
     local lastAccountPreviewMs=0
     local lastAutomaticAudit='Not run'
@@ -4464,6 +5125,45 @@ local function WGRCreateStorageCleanupPanel(frame,page)
     local expandedSavedOwners={}
     local expandedSavedCategories={}
     local Render
+    local function BeginAccountPreviewRefresh()
+        if accountPreviewChecking or transferSession then return end
+        accountPreviewChecking=true
+        accountPreviewError=nil
+        local startRevision=WGRStorageCleanupGetInventoryRevision
+            and WGRStorageCleanupGetInventoryRevision() or 0
+        local wallStart=debugprofilestop and debugprofilestop() or nil
+        local function finish(result,job)
+            accountPreviewChecking=false
+            accountPreviewJob=nil
+            accountPreviewCache=type(result)=='table' and result or {source={}}
+            accountPreviewRevision=startRevision
+            if job and tonumber(job.cpuMs) then
+                lastAccountPreviewMs=tonumber(job.cpuMs) or 0
+            elseif wallStart and debugprofilestop then
+                lastAccountPreviewMs=debugprofilestop()-wallStart
+            end
+            if Render then Render(true) end
+        end
+        local function failed(reason)
+            accountPreviewChecking=false
+            accountPreviewJob=nil
+            accountPreviewError=tostring(reason or 'Unknown account-preview error')
+            if Render then Render(true) end
+        end
+        if WGRStorageCleanupStartAccountPreviewAsync then
+            local job,err=WGRStorageCleanupStartAccountPreviewAsync(finish,failed)
+            accountPreviewJob=job
+            if not job then
+                accountPreviewChecking=false
+                accountPreviewError=tostring(err or 'Cooperative account preview unavailable')
+            end
+        else
+            -- Compatibility fallback only; modern Retail should use the
+            -- cooperative path above.
+            local ok,result=pcall(WGRStorageCleanupComputeAccountPreview)
+            if ok then finish(result) else failed(result) end
+        end
+    end
     local advancedToggle=CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
     advancedToggle:SetSize(124,22)
     advancedToggle:SetPoint("TOPRIGHT",panel,"TOPRIGHT",-4,-29)
@@ -4565,7 +5265,8 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 local ignored=WGRIsCharacterIgnored and WGRIsCharacterIgnored(name)
                 local removed=WGRIsCharacterRemoved and WGRIsCharacterRemoved(name)
                 local suffix=removed and ' (Removed)' or (ignored and ' (Ignored)' or '')
-                values[#values+1]={name,name..suffix}
+                local displayName=WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(name) or name
+                values[#values+1]={name,tostring(displayName)..suffix}
                 seen[key]=true
             end
         end
@@ -4574,7 +5275,8 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 local name=record and record.name
                 local key=name and string.lower(tostring(name))
                 if key and not seen[key] then
-                    values[#values+1]={name,name..' (Removed)'}
+                    local displayName=WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(name) or name
+                    values[#values+1]={name,tostring(displayName)..' (Removed)'}
                     seen[key]=true
                 end
             end
@@ -4734,7 +5436,8 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             ..'Account-wide Retention Preview')
         btn:SetScript('OnClick',function()
             showAccountPreview=not showAccountPreview
-            if showAccountPreview and not transferSession then accountPreviewCache=nil end
+            -- v0.73dj: collapsing/reopening is presentation-only. Keep the
+            -- frozen report; Refresh Preview is the explicit recompute path.
             Render(true)
         end)
         rows[#rows+1]=btn
@@ -4744,14 +5447,11 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         -- A displayed report is frozen until deliberate refresh. These
         -- numbers are read-only; showing a stale label is safer than hitching
         -- after every item drag, and no stale result authorizes disposal.
-        if not accountPreviewCache then
-            local started=debugprofilestop and debugprofilestop() or nil
-            accountPreviewCache=WGRStorageCleanupComputeAccountPreview()
-            if started then lastAccountPreviewMs=debugprofilestop()-started end
-            accountPreviewRevision=WGRStorageCleanupGetInventoryRevision
-                and WGRStorageCleanupGetInventoryRevision() or revision
+        -- v0.73dk computes the same preview cooperatively across frames.
+        if not accountPreviewCache and not accountPreviewChecking and not accountPreviewError then
+            BeginAccountPreviewRefresh()
         end
-        local stale=accountPreviewRevision~=revision
+        local stale=accountPreviewCache and accountPreviewRevision~=revision or false
         local refreshPreview=CreateFrame('Button',nil,content,'UIPanelButtonTemplate')
         refreshPreview:SetSize(150,20)
         refreshPreview:SetPoint('TOPLEFT',content,'TOPLEFT',630,-y+2)
@@ -4759,12 +5459,17 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         if transferSession then
             refreshPreview:Disable()
             refreshPreview:SetText('Finish Batch First')
+        elseif accountPreviewChecking then
+            refreshPreview:Disable()
+            refreshPreview:SetText('Calculating...')
         end
         refreshPreview:SetScript('OnClick',function()
-            if transferSession then return end
+            if transferSession or accountPreviewChecking then return end
             accountPreviewCache=nil
+            accountPreviewError=nil
             crosscheckSelection.source='NONE'
             crosscheckSelection.category='NONE'
+            BeginAccountPreviewRefresh()
             Render(true)
         end)
         rows[#rows+1]=refreshPreview
@@ -4783,6 +5488,14 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             rows[#rows+1]=entry
             y=y+21
         end
+        if accountPreviewChecking and not accountPreviewCache then
+            Line('Calculating account-wide retention preview across frames...',0.75,0.85,1)
+            return y+4
+        elseif accountPreviewError and not accountPreviewCache then
+            Line('Account-wide preview failed: '..tostring(accountPreviewError),1,0.35,0.35)
+            Line('Click Refresh Preview to try again.',1,0.75,0.35)
+            return y+4
+        end
         Line(string.format('%d holder/WBK items compared | %d groups | %d possible excess | %d review',
             source.scannedItems or 0,preview.groups or 0,preview.possible or 0,preview.unresolved or 0))
         Line(string.format('Coverage: %d scanned characters | %d missing leveling-character scans | %d incomplete | %d invalid-time sections',
@@ -4792,6 +5505,40 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         if provisional>0 or incomingProvisional>0 then
             Line(string.format('Tracking gap/legacy scans: %d holder/WBK + %d incoming sections provisional. Verify before disposal.',
                 provisional,incomingProvisional),1,0.75,0.35)
+        end
+        local ownerProblems={}
+        for _,diag in ipairs(source.ownerDiagnostics or {}) do
+            local bagCurrent=diag.bagGeneration==diag.currentGeneration
+            local pbkCurrent=diag.pbkGeneration==diag.currentGeneration
+            local bagItems=tonumber(diag.bagItems) or 0
+            local pbkItems=tonumber(diag.pbkItems) or 0
+            local hasKnownHolderStock=(bagItems+pbkItems)>0
+            -- v0.73dn: this red diagnostic is specifically about KNOWN saved
+            -- holder stock whose identity/trust can affect retention. Empty
+            -- legacy/unscanned sections remain visible in Coverage counts, but
+            -- do not misleadingly label a zero-stock character as a holder.
+            if hasKnownHolderStock and (not diag.resolved or not diag.level
+                or (bagItems>0 and (not diag.bagComplete or not bagCurrent))
+                or (pbkItems>0 and (not diag.pbkComplete or not pbkCurrent))) then
+                ownerProblems[#ownerProblems+1]=diag
+            end
+        end
+        if #ownerProblems>0 then
+            Line('Offline holder diagnostics: '..#ownerProblems..' character(s) have identity/snapshot trust problems.',1,0.45,0.35)
+            for i,diag in ipairs(ownerProblems) do
+                if i<=8 then
+                    local display=WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(diag.identity) or diag.identity
+                    Line(string.format('  %s | roster %s | level %s | BAG %d %s gen %s/%s | PBK %d %s gen %s/%s',
+                        tostring(display),diag.resolved and 'OK' or 'MISS',tostring(diag.level or '?'),
+                        diag.bagItems or 0,diag.bagComplete and 'complete' or 'INCOMPLETE',
+                        tostring(diag.bagGeneration or '?'),tostring(diag.currentGeneration or '?'),
+                        diag.pbkItems or 0,diag.pbkComplete and 'complete' or 'INCOMPLETE',
+                        tostring(diag.pbkGeneration or '?'),tostring(diag.currentGeneration or '?')),1,0.65,0.45)
+                end
+            end
+            if #ownerProblems>8 then Line('  Additional affected holders: '..(#ownerProblems-8),1,0.65,0.45) end
+        else
+            Line('Offline holder diagnostics: saved character identities and snapshot generations resolve normally.',0.65,0.9,0.65)
         end
         if stale then
             Line('Inventory changed since preview. Click Refresh Preview for updated estimates.',1,0.75,0.35)
@@ -4809,7 +5556,42 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 for category,n in pairs(o.types or {}) do cats[#cats+1]=category..' '..n end
                 table.sort(cats)
                 local detail=#cats>0 and (' ('..table.concat(cats,', ')..')') or ''
-                Line(owner..': '..o.possible..' possible excess, '..o.unresolved..' review'..detail)
+                Line(tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(owner) or owner)..': '..o.possible..' possible excess, '..o.unresolved..' review'..detail)
+            end
+        end
+        local retained=preview.retainedAssignments or {}
+        if #retained>0 then
+            local toggle=CreateFrame('Button',nil,content)
+            toggle:SetSize(790,23);toggle:SetPoint('TOPLEFT',content,'TOPLEFT',12,-y)
+            local label=toggle:CreateFontString(nil,'OVERLAY','GameFontHighlight')
+            label:SetPoint('LEFT',toggle,'LEFT',0,0)
+            label:SetText((showRetainedAssignments and '[-] ' or '[+] ')
+                ..'Retained holder assignments ('..#retained..'; read-only)')
+            toggle:SetScript('OnClick',function()
+                showRetainedAssignments=not showRetainedAssignments
+                Render(true)
+            end)
+            rows[#rows+1]=toggle;y=y+25
+            if showRetainedAssignments then
+                local ordered={}
+                for _,entry in ipairs(retained) do ordered[#ordered+1]=entry end
+                table.sort(ordered,function(a,b)
+                    if tostring(a.owner)~=tostring(b.owner) then return tostring(a.owner)<tostring(b.owner) end
+                    if tostring(a.target)~=tostring(b.target) then return tostring(a.target)<tostring(b.target) end
+                    if tostring(a.category)~=tostring(b.category) then return tostring(a.category)<tostring(b.category) end
+                    return (tonumber(a.itemLevel) or 0)>(tonumber(b.itemLevel) or 0)
+                end)
+                local lastOwner
+                for _,entry in ipairs(ordered) do
+                    if lastOwner~=entry.owner then
+                        Line('  Holder: '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.owner) or entry.owner),0.85,0.85,0.85)
+                        lastOwner=entry.owner
+                    end
+                    local target=entry.target and tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(entry.target) or entry.target) or 'unassigned future demand'
+                    local tier=entry.targetLevel and (' / level '..tostring(entry.targetLevel)) or ''
+                    Line('    '..tostring(entry.itemLink or '?')..' ilvl '..tostring(entry.itemLevel or 0)
+                        ..' -> '..target..tier,0.77,0.77,0.77)
+                end
             end
         end
         -- Diagnostic explanation of REVIEW, never an instruction to dispose.
@@ -4849,7 +5631,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         for _,owner in ipairs(incomingNames) do
             local record=preview.incomingOwners[owner]
             if record.observed>0 then
-                Line(owner..': '..record.observed..' observed, '..record.transferable
+                Line(tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(owner) or owner)..': '..record.observed..' observed, '..record.transferable
                     ..' binding-verified, '..record.unverified..' unverified; '
                     ..record.hypotheticalSelected..' future-use, '
                     ..record.hypotheticalUnselected..' not selected, '
@@ -4888,7 +5670,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 local lastOwner
                 for _,detail in ipairs(ordered) do
                     if lastOwner~=detail.owner then
-                        Line('  '..detail.owner..' (incoming gear)',0.85,0.85,0.85)
+                        Line('  '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(detail.owner) or detail.owner)..' (incoming gear)',0.85,0.85,0.85)
                         lastOwner=detail.owner
                     end
                     -- An individual observed slot is a distinct physical copy
@@ -4921,7 +5703,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                         if detail.status=='SELECTED' and detail.assignment then
                             local assigned=detail.assignment
                             local spec=assigned.specID and (' | spec ID '..tostring(assigned.specID)) or ''
-                            Line('    Modeled recipient: '..tostring(assigned.name)
+                            Line('    Modeled recipient: '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(assigned.name) or assigned.name)
                                 ..' (future tier level '..tostring(assigned.level)..')'..spec,
                                 0.75,0.9,0.75)
                         elseif detail.status=='SELECTED' then
@@ -4930,7 +5712,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                         if #(detail.candidates or {})>0 then
                             local candidates={}
                             for i,name in ipairs(detail.candidates) do
-                                if i<=5 then candidates[#candidates+1]=name end
+                                if i<=5 then candidates[#candidates+1]=(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(name) or name) end
                             end
                             local extra=#detail.candidates>5 and (' + '..(#detail.candidates-5)..' more') or ''
                             Line('    Eligible future recipients: '..table.concat(candidates,', ')..extra,
@@ -5103,8 +5885,10 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         if item.binding=="UNKNOWN" then return "Extra gear - binding needs review" end
         local prefix=item.binding=="WARBAND" and "warbound" or "boe"
         local recipient=settings[prefix.."Recipient"] or "CURRENT"
-        if recipient~="CURRENT" and recipient~=UnitName("player") then
-            return "Extra gear - route to "..tostring(recipient).." manually"
+        if recipient~="CURRENT"
+            and not (WGRDataIsCurrentCharacter and WGRDataIsCurrentCharacter(recipient))
+        then
+            return "Extra gear - route to "..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(recipient) or recipient).." manually"
         end
         return "Extra gear"
     end
@@ -5121,7 +5905,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
     }
     local function SlotSectionName(item)
         if item.cleanupGroupLabel then return item.cleanupGroupLabel end
-        local _,_,_,_,_,_,_,_,equipLoc=C_Item.GetItemInfo(item.itemLink)
+        local equipLoc=WGRStorageCleanupResolveStaticItemData(item)
         if equipLoc and (IsSupportedWeapon and IsSupportedWeapon(item.itemLink)
             or (WGROffhandEquipLocs and WGROffhandEquipLocs[equipLoc])) then
             local section,category
@@ -5173,6 +5957,11 @@ local function WGRCreateStorageCleanupPanel(frame,page)
     -- must never erase the current completed result. Any passive change that
     -- cannot be remapped is flagged for the user's next manual Rescan instead.
     local accountChecking=false
+    local localScanChecking=false
+    -- v0.73aq: shared only across one explicit Scan Inventory transaction.
+    -- Discard it on completion/failure so later routing changes never reuse
+    -- an old recommendation.
+    local cleanupScanRecommendationCache=nil
     transferSession=nil
     local cleanupTransferBusy=false
     local function PhysicalKey(item)
@@ -5220,9 +6009,9 @@ local function WGRCreateStorageCleanupPanel(frame,page)
     -- observations. Compare the actual account STOCK and confidence contents
     -- when that happens, rather than cancelling a legitimate account proof
     -- merely because a passive timestamp/classification was rewritten.
-    local function AccountStockSignature()
-        local source=WGRStorageCleanupGetAccountSnapshotCandidates and
-            WGRStorageCleanupGetAccountSnapshotCandidates()
+    local function AccountStockSignature(source)
+        source=source or (WGRStorageCleanupGetAccountSnapshotCandidates and
+            WGRStorageCleanupGetAccountSnapshotCandidates())
         if not source or source.unavailable then return nil end
         local parts={}
         for _,pool in ipairs({source.records or {},source.incoming or {}}) do
@@ -5314,7 +6103,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         _G.WGRStorageCleanupLastInvalidationDiagnosticText=lastCleanupInvalidationText
     end
     local function ApplyAccountClassification(keep,surplus,review,physical,audit)
-        if not audit then return keep,surplus,review end
+        if not audit or audit.noProofRequired then return keep,surplus,review end
         local verified,retained,possible,uncertain={},{},{},{}
         local retainedAssignments={}
         local verifiedTrinket={}
@@ -5359,7 +6148,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 for label in pairs(owners) do ownerList[#ownerList+1]=label end
                 table.sort(ownerList)
                 local suffix=''
-                if #ownerList==1 then suffix=' ('..ownerList[1]..')'
+                if #ownerList==1 then suffix=' ('..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(ownerList[1]) or ownerList[1])..')'
                 elseif #ownerList>1 then suffix=' ('..tostring(#ownerList)..' saved locations)' end
                 if provisional>0 and disposeMarks>0 then
                     possibleReasons[entry.candidateKey]=
@@ -6088,6 +6877,26 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         return changed
     end
 
+    local function RemoveDisplayedPhysicalCopy(oldKey)
+        if not oldKey then return false end
+        local changed=false
+        local function RemoveFrom(list)
+            if type(list)~='table' then return end
+            for index=#list,1,-1 do
+                if AccountItemKey(list[index])==oldKey then
+                    table.remove(list,index)
+                    changed=true
+                end
+            end
+        end
+        RemoveFrom(displayedKeep)
+        RemoveFrom(displayedSurplus)
+        RemoveFrom(displayedReview)
+        RemoveFrom(displayedPhysicalItems)
+        if changed then displayedTotal=#(displayedPhysicalItems or {}) end
+        return changed
+    end
+
     -- v0.72av: manual drag/drop override reconciliation lives in
     -- StorageCleanup.lua because it owns the persistent physical-copy marks.
     -- Once that code proves old GUID -> new GUID, mirror the same exact move
@@ -6112,6 +6921,14 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             -- v0.72aw: row location changes are cheap in memory; batch the
             -- actual Cleanup redraw so a burst of manual drags does not rebuild
             -- the full list once per item.
+            ScheduleCleanupVisibleAuditRefresh(0.06)
+        end
+    end
+    WGRStorageCleanupNotifyRemovedTerminalMove=function(oldItem)
+        if type(oldItem)~='table' then return end
+        local oldKey=AccountItemKey(oldItem)
+        if RemoveDisplayedPhysicalCopy(oldKey) then
+            FlagCleanupNeedsManualRescan('Shared item moved into Removed local storage')
             ScheduleCleanupVisibleAuditRefresh(0.06)
         end
     end
@@ -6186,7 +7003,13 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                         source=move.destination,bagID=move.targetBagID,slotID=move.targetSlotID,
                         itemLink=move.itemLink,location=destinationLocation[move.destination] or '?',
                     }
-                    RemapDisplayedPhysicalCopy(oldKey,live)
+                    local terminalLocal=WGRStorageCleanupCurrentCharacterRemoved() and
+                        (move.destination=='BAGS' or move.destination=='PERSONAL_BANK')
+                    if terminalLocal then
+                        RemoveDisplayedPhysicalCopy(oldKey)
+                    else
+                        RemapDisplayedPhysicalCopy(oldKey,live)
+                    end
                 end
             end
         end
@@ -6391,8 +7214,10 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             local button=CreateFrame('Button',nil,content,'UIPanelButtonTemplate')
             button:SetSize(318,23)
             button:SetPoint('TOPLEFT',content,'TOPLEFT',def.x,-y)
+            local recipientDisplayName = def.recipient=='CURRENT' and 'Choose recipient'
+                or (WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(def.recipient) or def.recipient)
             button:SetText('Prepare DISPOSE Mail ('..math.min(def.count,12)..') '..def.label..' -> '..
-                tostring(def.recipient=='CURRENT' and 'Choose recipient' or def.recipient))
+                tostring(recipientDisplayName))
             if def.recipient=='CURRENT' or not (WGRMail and WGRMail.mailboxOpen)
                 or not WGRMailPrepareDisposalDraft then button:Disable() end
             button:SetScript('OnClick',function()
@@ -6515,9 +7340,13 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             content:SetHeight(1)
             return
         end
-        local current=UnitName("player") or "Current character"
-        if WGRIsCharacterRemoved and WGRIsCharacterRemoved(current) then
-            summary:SetText("Storage Cleanup unavailable on Removed characters.")
+        local current=WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName("player") or "Current character"
+        local currentRemoved=WGRIsCharacterRemoved and WGRIsCharacterRemoved(current)==true
+        if localScanChecking then
+            refresh:SetText("Scanning...")
+            summary:SetFontObject(GameFontNormal)
+            summary:SetJustifyH("CENTER")
+            summary:SetText(currentRemoved and "SCANNING SHARED WARBAND STORAGE..." or "SCANNING LOCAL STORAGE...")
             content:SetHeight(1)
             return
         end
@@ -6531,8 +7360,13 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             refresh:SetText('Scan Inventory')
             summary:SetFontObject(GameFontHighlightSmall)
             summary:SetJustifyH('LEFT')
-            summary:SetText(string.format("Ready to scan | PBK %s | WBK %s",
-                prePBK and "open" or "closed",preWBK and "open" or "closed"))
+            if currentRemoved then
+                summary:SetText(string.format("Ready to scan shared WBK | Local EQ/BAG/PBK excluded (Removed) | WBK %s",
+                    preWBK and "open" or "closed"))
+            else
+                summary:SetText(string.format("Ready to scan | PBK %s | WBK %s",
+                    prePBK and "open" or "closed",preWBK and "open" or "closed"))
+            end
             content:SetHeight(1)
             return
         end
@@ -6590,7 +7424,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
         else
             local started=debugprofilestop and debugprofilestop() or nil
             local physical
-            keep,surplus,review,total,pbk,wbk,physical=WGRStorageCleanupAnalyze()
+            keep,surplus,review,total,pbk,wbk,physical=WGRStorageCleanupAnalyze(cleanupScanRecommendationCache)
             if accountWasFresh and accountAudit and
                 AccountPhysicalSignature(physical)==accountAudit.signature then
                 keep,surplus,review=ApplyAccountClassification(
@@ -6649,12 +7483,19 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 #keep,#surplus,inBags,otherBank,returned,tip))
         else
             local mode=accountChecking and 'ACCOUNT-WIDE CHECKING...'
+                or (accountAudit and accountAudit.noProofRequired and 'ACCOUNT CHECK NOT REQUIRED'
                 or (accountAudit and 'ACCOUNT CHECK COMPLETE'
-                or 'LOCAL PREVIEW ONLY — Scan Inventory for account-wide verification')
+                or 'LOCAL PREVIEW ONLY — Scan Inventory for account-wide verification'))
             summary:SetFontObject(GameFontHighlightSmall)
             summary:SetJustifyH("LEFT")
             refresh:SetText(accountChecking and "Scanning..." or "Rescan Inventory")
-            local summaryText=string.format("%s | %d items checked | KEEP %d | CLEAN UP %d | NEEDS ATTENTION %d | PBK %s | WBK %s",mode,total,#keep,#surplus,#review,pbk and "open" or "closed",wbk and "open" or "closed").."\nFuture-use gear only — immediate upgrades stay in Recommendations."
+            local storageStatus
+            if currentRemoved then
+                storageStatus=string.format("WBK %s | Local EQ/BAG/PBK excluded (Removed)",wbk and "open" or "closed")
+            else
+                storageStatus=string.format("PBK %s | WBK %s",pbk and "open" or "closed",wbk and "open" or "closed")
+            end
+            local summaryText=string.format("%s | %d items checked | KEEP %d | CLEAN UP %d | NEEDS ATTENTION %d | %s",mode,total,#keep,#surplus,#review,storageStatus).."\nFuture-use gear only — immediate upgrades stay in Recommendations."
             if cleanupNeedsManualRescan then
                 summaryText=summaryText.."\n|cffffcc00Inventory changed — Rescan Inventory when ready.|r"
             end
@@ -6730,7 +7571,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                         local location=line:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
                         location:SetPoint('BOTTOMLEFT',line,'BOTTOMLEFT',2,2)
                         location:SetWidth(625);location:SetJustifyH('LEFT')
-                        location:SetText('Recorded owner: '..tostring(record.owner or '?')..
+                        location:SetText('Recorded owner: '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(record.owner) or record.owner or '?')..
                             ' | last marked slot: '..tostring(record.lastBag or '?')..':'..
                             tostring(record.lastSlot or '?')..' (not live-verified)')
                         local clear=CreateFrame('Button',nil,line,'UIPanelButtonTemplate')
@@ -6759,6 +7600,29 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 y=y+6
             end
         end
+        -- Guided-mode empty state: after a completed, current account scan,
+        -- avoid rendering an empty CLEAN UP section full of disabled controls.
+        -- Advanced mode retains its detailed/diagnostic views.
+        if not content.WGRShowAdvancedCleanup and not transferSession and accountAudit
+            and not accountChecking and not cleanupNeedsManualRescan
+            and #surplus==0 and #review==0 and #staged==0 then
+            local empty=CreateFrame('Frame',nil,content)
+            empty:SetSize(790,54)
+            empty:SetPoint('TOPLEFT',content,'TOPLEFT',0,-y)
+            local title=empty:CreateFontString(nil,'OVERLAY','GameFontNormal')
+            title:SetPoint('TOP',empty,'TOP',0,-2)
+            title:SetText('No Cleanup Items Found')
+            title:SetTextColor(1,0.82,0)
+            local note=empty:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
+            note:SetPoint('TOP',title,'BOTTOM',0,-7)
+            note:SetText('No items in the currently scanned storage need cleanup.')
+            note:SetTextColor(0.78,0.78,0.78)
+            rows[#rows+1]=empty
+            y=y+58
+            content:SetHeight(math.max(1,y+10))
+            return
+        end
+
         for _,group in ipairs({{'KEEP',keep,0.25,1,0.45,false},{'SURPLUS',surplus,1,0.48,0.25,true},{'REVIEW',review,1,0.80,0.18,false}}) do
             if group[1]=='KEEP' and not content.WGRShowAdvancedCleanup then
                 -- The retained count stays in the summary, details in Advanced.
@@ -6952,13 +7816,13 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             end
             local toStage={}
             for i=1,math.min(20,#available) do toStage[#toStage+1]=available[i] end
-            local owner=frozen.source=='PERSONAL_BANK' and (UnitName('player') or 'Current character')
+            local owner=frozen.source=='PERSONAL_BANK' and (WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player') or 'Current character')
                 ..' / Personal Bank' or 'Shared Warbank'
             local header=CreateFrame('Frame',nil,content)
             header:SetSize(790,42);header:SetPoint('TOPLEFT',content,'TOPLEFT',12,-y)
             local title=header:CreateFontString(nil,'OVERLAY','GameFontHighlightSmall')
             title:SetAllPoints();title:SetJustifyH('LEFT')
-            title:SetText('Frozen cross-check: '..frozen.category..' / '..owner..
+            title:SetText('Frozen cross-check: '..frozen.category..' / '..tostring(WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(owner) or owner)..
                 ' | '..#remaining..' approved pending; '..#toStage..' listed next (max 20).'..
                 (session.unverified and '  UNVERIFIED: movements locked.' or ''))
             rows[#rows+1]=header
@@ -7000,7 +7864,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                     OnAccept=function(_,data)
                         if not data or transferSession~=data.session or cleanupTransferBusy
                             or data.session.unverified or not settings.enabled
-                            or UnitName('player')~=data.owner then return end
+                            or not (WGRDataCharactersEqual and WGRDataCharactersEqual(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player'), data.owner)) then return end
                         local pending=WGRStorageCleanupFrozenCrosscheckPending(data.session)
                         local visible={}
                         for _,item in ipairs(pending) do
@@ -7018,7 +7882,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                     end,
                 }
                 StaticPopup_Show('WGR_CONFIRM_STORAGE_CLEANUP_MORE',
-                    tostring(#selected),nil,{records=selected,session=session,owner=UnitName('player')})
+                    tostring(#selected),nil,{records=selected,session=session,owner=(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player'))})
             end
             local single=CreateFrame('Button',nil,content,'UIPanelButtonTemplate')
             single:SetSize(245,23);single:SetPoint('TOPLEFT',content,'TOPLEFT',12,-y)
@@ -7078,7 +7942,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                         end
                     end
                 end
-                local currentOwner=UnitName('player') or 'Current character'
+                local currentOwner=WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player') or 'Current character'
                 local sourceNames={
                     PERSONAL_BANK=currentOwner..' / Personal Bank',
                     WARBAND_BANK='Shared Warbank',
@@ -7184,7 +8048,7 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                                     and WGRStorageCleanupGetInventoryRevision() or 0
                                 if not settings.enabled or cleanupTransferBusy or transferSession
                                     or revision~=data.revision or revision~=accountPreviewRevision
-                                    or UnitName('player')~=data.owner then
+                                    or not (WGRDataCharactersEqual and WGRDataCharactersEqual(WGRDataGetCurrentCharacterCanonicalIdentity and WGRDataGetCurrentCharacterCanonicalIdentity() or UnitName('player'), data.owner)) then
                                     print('|cffffaa00WBGR:|r Selected account cross-check is stale. Nothing was moved.')
                                     return
                                 end
@@ -7265,96 +8129,220 @@ local function WGRCreateStorageCleanupPanel(frame,page)
                 print('|cffffaa00WBGR:|r Batch location check: '..reason..'. Nothing was moved or reclassified.')
             end
         end
-        if showAccountPreview and not transferSession then accountPreviewCache=nil end
+        -- v0.73dk: Scan Inventory updates the local/account snapshot revision, but
+        -- must not silently start a second full Account-Wide Retention Preview.
+        -- Keep the frozen preview visible; its revision will show as stale and
+        -- Refresh Preview remains the explicit account-wide recompute action.
+        if showAccountPreview and accountPreviewCache then accountPreviewRevision=-1 end
+        if not transferSession then cleanupScanRecommendationCache={} end
         local isManualAudit=(not transferSession) and settings.enabled and
-            not (WGRRoutingIsPaused and WGRRoutingIsPaused()) and
-            not (WGRIsCharacterRemoved and WGRIsCharacterRemoved(UnitName('player')))
-        Render()
-        if isManualAudit and not accountChecking and not transferSession then
+            not (WGRRoutingIsPaused and WGRRoutingIsPaused())
+
+        if isManualAudit and WGRStorageCleanupStartLocalAnalyzeAsync then
             accountAuditSerial=accountAuditSerial+1
             local serial=accountAuditSerial
-            if displayedPhysicalItems and WGRStorageCleanupStartAccountCheckAsync then
-                accountChecking=true
-                accountAudit=nil
-                Render(true)
-                local previousDecisionSignature=nil
-                local pass=0
-                local maxPasses=3
-                local function FinishAccountCheckFailure(message)
+            localScanChecking=true
+            accountChecking=false
+            accountAudit=nil
+            Render(true)
+
+            local localJob,localErr=WGRStorageCleanupStartLocalAnalyzeAsync(
+                cleanupScanRecommendationCache,
+                function(localResult)
                     if serial~=accountAuditSerial then return end
-                    accountChecking=false
-                    accountAudit=nil
-                    if message then print('|cffffaa00WBGR:|r '..message) end
-                    Render(true)
-                end
-                local RunAccountCheckPass
-                RunAccountCheckPass=function()
-                    if serial~=accountAuditSerial then return end
-                    if not settings.enabled or transferSession then
-                        FinishAccountCheckFailure('Account check stopped because Storage Cleanup changed state.')
+                    localScanChecking=false
+                    if type(localResult)~='table' then
+                        accountChecking=false
+                        cleanupScanRecommendationCache=nil
+                        print('|cffffaa00WBGR:|r Local Storage Cleanup scan did not return a result.')
+                        Render(true)
                         return
                     end
-                    pass=pass+1
-                    local physical=displayedPhysicalItems
-                    local signature=AccountPhysicalSignature(physical)
-                    local startStockSignature=AccountStockSignature()
-                    if not signature or not startStockSignature then
-                        FinishAccountCheckFailure('Account-wide check unavailable; run Scan Inventory again.')
-                        return
+                    displayedKeep=localResult.keep or {}
+                    displayedSurplus=localResult.surplus or {}
+                    displayedReview=localResult.review or {}
+                    displayedTotal=tonumber(localResult.total) or 0
+                    displayedPBK=not not localResult.pbk
+                    displayedWBK=not not localResult.wbk
+                    displayedPhysicalItems=localResult.physical or {}
+                    hasDisplayedAudit=true
+                    if WGRRestoreDisposeTodoAfterManualScan then
+                        WGRRestoreDisposeTodoAfterManualScan('ALL')
                     end
-                    local job,err=WGRStorageCleanupStartAccountCheckAsync(physical,function(report)
-                        if serial~=accountAuditSerial then return end
-                        local revision=WGRStorageCleanupGetInventoryRevision and
+
+                    -- v0.73as: account-wide allocation is a safety proof for
+                    -- NEW automatic cleanup candidates. It cannot add safety
+                    -- to an exact manual DISPOSE mark. If manual DISPOSE is
+                    -- the only cleanup row and there is no REVIEW uncertainty,
+                    -- finish after the local pass instead of walking every
+                    -- saved holder snapshot. Automatic surplus still receives
+                    -- the full conservative account-wide proof.
+                    -- v0.73dm: the v0.73as fast path is valid ONLY when the
+                    -- entire non-empty audit consists of exact active manual DISPOSE
+                    -- copies. Ordinary KEEP rows still need the mature account-wide
+                    -- allocation because trusted offline holder stock can displace a
+                    -- locally-retained copy and make it CLEAN UP. The old condition
+                    -- accidentally treated an all-KEEP result as "manual only" and
+                    -- skipped the account check entirely.
+                    local needsAccountProof=(#displayedReview>0 or #displayedKeep>0 or #displayedSurplus==0)
+                    if not needsAccountProof then
+                        for _,item in ipairs(displayedSurplus) do
+                            local manualDispose=item.cleanupDisposition=='MANUAL_DISPOSE'
+                                or (item.cleanupOverride=='DISPOSE' and
+                                    WGRStorageCleanupIsDisposeCopy and
+                                    WGRStorageCleanupIsDisposeCopy(
+                                        item.bagID,item.slotID,item.itemLink,item.source))
+                            if not manualDispose then
+                                needsAccountProof=true
+                                break
+                            end
+                        end
+                    end
+                    if not needsAccountProof then
+                        local sourceSnapshot=WGRStorageCleanupGetAccountSnapshotCandidates and
+                            WGRStorageCleanupGetAccountSnapshotCandidates() or nil
+                        accountChecking=false
+                        accountAudit={
+                            noProofRequired=true,
+                            possible={},verifiedPossible={},retained={},uncertain={},
+                            evidence={},trinketEvidence={},retentionDetails={},
+                            signature=AccountPhysicalSignature(displayedPhysicalItems),
+                            stockSignature=AccountStockSignature(sourceSnapshot),
+                        }
+                        accountAuditRevision=WGRStorageCleanupGetInventoryRevision and
                             WGRStorageCleanupGetInventoryRevision() or 0
-                        local fresh=WGRStorageCleanupScanAccessible()
-                        if AccountStockSignature()~=startStockSignature or
-                            AccountPhysicalSignature(fresh)~=signature or
-                            not settings.enabled or transferSession then
-                            FinishAccountCheckFailure('Account check became stale; run Scan Inventory again.')
+                        cleanupNeedsManualRescan=false
+                        cleanupNeedsManualRescanReason=nil
+                        cleanupScanRecommendationCache=nil
+                        if WGRPerfRecord then
+                            WGRPerfRecord('cleanup_account_fastpath',0,
+                                'manual DISPOSE only; account allocation not required')
+                        end
+                        Render(true)
+                        return
+                    end
+
+                    if not WGRStorageCleanupStartAccountCheckAsync then
+                        accountChecking=false
+                        cleanupScanRecommendationCache=nil
+                        Render(true)
+                        return
+                    end
+
+                    accountChecking=true
+                    Render(true)
+                    local previousDecisionSignature=nil
+                    local pass=0
+                    local maxPasses=3
+                    local accountSourceSnapshot=nil
+                    -- Reuse exact-link demand facts already proven by the
+                    -- local pass. Account stock still counts every physical
+                    -- copy independently; only eligibility math is shared.
+                    local accountStockDemandCache=localResult.demandCache or {}
+                    local function FinishAccountCheckFailure(message)
+                        if serial~=accountAuditSerial then return end
+                        localScanChecking=false
+                        accountChecking=false
+                        accountAudit=nil
+                        cleanupScanRecommendationCache=nil
+                        if message then print('|cffffaa00WBGR:|r '..message) end
+                        Render(true)
+                    end
+                    local RunAccountCheckPass
+                    RunAccountCheckPass=function()
+                        if serial~=accountAuditSerial then return end
+                        if not settings.enabled or transferSession then
+                            FinishAccountCheckFailure('Account check stopped because Storage Cleanup changed state.')
                             return
                         end
-                        local decisionSignature=WGRStorageCleanupAccountReportSignature and
-                            WGRStorageCleanupAccountReportSignature(report)
-                        if previousDecisionSignature and decisionSignature==previousDecisionSignature then
-                            accountChecking=false
-                            accountAudit=report
-                            accountAudit.signature=signature
-                            accountAudit.stockSignature=startStockSignature
-                            accountAuditRevision=revision
-                            -- v0.72ao: A successful explicit account check is
-                            -- authoritative.  Clear any stale/manual-rescan flag
-                            -- before redrawing so Mark DISPOSE / Mark All are
-                            -- immediately available again.
-                            cleanupNeedsManualRescan=false
-                            cleanupNeedsManualRescanReason=nil
-                            Render(true)
-                        elseif pass>=maxPasses then
-                            FinishAccountCheckFailure('Account check did not stabilize; run Scan Inventory again.')
-                        else
-                            previousDecisionSignature=decisionSignature
-                            -- Re-run the same local scan/save stage while the guided UI
-                            -- remains in CHECKING state, then verify the account result
-                            -- again. This mirrors an immediate manual rescan without
-                            -- exposing the intermediate classification to the user.
-                            Render()
-                            RunAccountCheckPass()
+                        pass=pass+1
+                        local physical=displayedPhysicalItems
+                        local signature=AccountPhysicalSignature(physical)
+                        if not accountSourceSnapshot and WGRStorageCleanupGetAccountSnapshotCandidates then
+                            accountSourceSnapshot=WGRStorageCleanupGetAccountSnapshotCandidates()
                         end
-                    end,function(reason)
-                        if serial~=accountAuditSerial then return end
-                        FinishAccountCheckFailure('Account-wide check withheld: '..tostring(reason))
-                    end)
-                    if not job then
-                        FinishAccountCheckFailure('Account-wide check unavailable: '..tostring(err))
+                        local startRevision=WGRStorageCleanupGetInventoryRevision and
+                            WGRStorageCleanupGetInventoryRevision() or 0
+                        local startStockSignature=AccountStockSignature(accountSourceSnapshot)
+                        if not signature or not startStockSignature then
+                            FinishAccountCheckFailure('Account-wide check unavailable; run Scan Inventory again.')
+                            return
+                        end
+                        -- The first stabilization pass needs only decision-bearing
+                        -- proof. Build the expensive display-only retention reasons
+                        -- on pass 2+, which is normally the final stable pass.
+                        local includeRetentionDetails=pass>1
+                        local job,err=WGRStorageCleanupStartAccountCheckAsync(physical,function(report)
+                            if serial~=accountAuditSerial then return end
+                            local revision=WGRStorageCleanupGetInventoryRevision and
+                                WGRStorageCleanupGetInventoryRevision() or 0
+                            local fresh=WGRStorageCleanupScanAccessible()
+                            -- Most clean scans do not change the snapshot revision.
+                            -- Re-enumerate the whole account stock only when it DID
+                            -- change; unchanged revisions are already proof that the
+                            -- cached source snapshot still describes this pass.
+                            local currentStockSignature=startStockSignature
+                            if revision~=startRevision then
+                                currentStockSignature=AccountStockSignature()
+                            end
+                            if currentStockSignature~=startStockSignature or
+                                AccountPhysicalSignature(fresh)~=signature or
+                                not settings.enabled or transferSession then
+                                FinishAccountCheckFailure('Account check became stale; run Scan Inventory again.')
+                                return
+                            end
+                            local decisionSignature=WGRStorageCleanupAccountReportSignature and
+                                WGRStorageCleanupAccountReportSignature(report)
+                            if previousDecisionSignature and decisionSignature==previousDecisionSignature then
+                                accountChecking=false
+                                accountAudit=report
+                                accountAudit.signature=signature
+                                accountAudit.stockSignature=startStockSignature
+                                accountAuditRevision=revision
+                                cleanupNeedsManualRescan=false
+                                cleanupNeedsManualRescanReason=nil
+                                cleanupScanRecommendationCache=nil
+                                Render(true)
+                            elseif pass>=maxPasses then
+                                FinishAccountCheckFailure('Account check did not stabilize; run Scan Inventory again.')
+                            else
+                                previousDecisionSignature=decisionSignature
+                                Render(true)
+                                RunAccountCheckPass()
+                            end
+                        end,function(reason)
+                            if serial~=accountAuditSerial then return end
+                            FinishAccountCheckFailure('Account-wide check withheld: '..tostring(reason))
+                        end,cleanupScanRecommendationCache,accountSourceSnapshot,
+                            accountStockDemandCache,includeRetentionDetails)
+                        if not job then
+                            FinishAccountCheckFailure('Account-wide check unavailable: '..tostring(err))
+                        end
                     end
-                end
-                RunAccountCheckPass()
+                    RunAccountCheckPass()
+                end,
+                function(reason)
+                    if serial~=accountAuditSerial then return end
+                    localScanChecking=false
+                    accountChecking=false
+                    accountAudit=nil
+                    cleanupScanRecommendationCache=nil
+                    print('|cffffaa00WBGR:|r Local Storage Cleanup scan failed: '..tostring(reason))
+                    Render(true)
+                end)
+            if not localJob then
+                localScanChecking=false
+                accountChecking=false
+                cleanupScanRecommendationCache=nil
+                print('|cffffaa00WBGR:|r Local Storage Cleanup scan unavailable: '..tostring(localErr))
+                Render(true)
             end
-        end
-        -- A deliberate Scan Inventory can resurface still-present disposal
-        -- reminders. This must NOT run for passive scans, tab redraws, frozen
-        -- batch location checks, or other To Do refreshes.
-        if isManualAudit and WGRRestoreDisposeTodoAfterManualScan then
-            WGRRestoreDisposeTodoAfterManualScan('ALL')
+        else
+            -- Fallback for older clients without cooperative scan support.
+            Render()
+            if isManualAudit and WGRRestoreDisposeTodoAfterManualScan then
+                WGRRestoreDisposeTodoAfterManualScan('ALL')
+            end
         end
     end)
     newAudit=CreateFrame('Button',nil,panel,'UIPanelButtonTemplate')
@@ -7426,7 +8414,10 @@ local function WGRCreateStorageCleanupPanel(frame,page)
             button1=YES,button2=NO,timeout=0,whileDead=true,hideOnEscape=true,preferredIndex=3,
             OnAccept=function()
                 transferSession=nil
-                accountPreviewCache=nil -- recompute only after the frozen batch is over
+                -- Keep the prior read-only preview visible but stale. The
+                -- subsequent Scan Inventory must not run a second account-wide
+                -- preview concurrently; Refresh Preview explicitly recomputes it.
+                accountPreviewRevision=-1
                 crosscheckSelection.source='NONE'
                 crosscheckSelection.category='NONE'
                 print('|cff33ff99WBGR:|r Batch finished. Scanning inventory again...')
@@ -7765,6 +8756,8 @@ function WGRCreateGearSearchView(
     )
 
     local allRows = {}
+    local rowsDirty = true
+    local detailIndexCache = nil
     local categoryDropdown,
           slotDropdown,
           primaryDropdown,
@@ -7877,11 +8870,10 @@ function WGRCreateGearSearchView(
         -- Character values come only from currently saved Gear Holder rows.
         -- WBK rows have no character owner and are therefore omitted.
         return
-            WGRGearSearchUniqueOptions(
+            WGRGearSearchCharacterOptions(
                 ValidRowsForOptions(
                     "character"
-                ),
-                "character"
+                )
             )
     end
 
@@ -8138,14 +9130,21 @@ function WGRCreateGearSearchView(
     local function Render()
         ClearRows()
 
-        allRows = WGRGearSearchCollectRows()
+        if rowsDirty then
+            allRows = WGRGearSearchCollectRows()
+            detailIndexCache=nil
+            rowsDirty=false
+        end
         local filtered = {}
         for _, row in ipairs(allRows) do
             if WGRGearSearchMatches(row,state) then filtered[#filtered+1]=row end
         end
         filtered = WGRGearSearchAggregate(filtered)
-        local detailIndex=WGRGearSearchBuildTrackedDetailIndex()
         local detailEnabled=WGRGearSearchCleanupDetailEnabled()
+        if detailEnabled and not detailIndexCache then
+            detailIndexCache=WGRGearSearchBuildTrackedDetailIndex()
+        end
+        local detailIndex=detailEnabled and (detailIndexCache or {}) or {}
 
         resultSummary:SetText(
             tostring(#filtered).." matching entr"..(#filtered==1 and "y" or "ies")..
@@ -8165,7 +9164,8 @@ function WGRCreateGearSearchView(
             local details=detailEnabled and detailIndex[key] or nil
             local expandable=details and #details>0
             local values={record.category,record.slot,record.primary,record.type,
-                record.character,record.location,tostring(record.quantity or 0)}
+                (WGRDataFormatCharacterDisplayName and WGRDataFormatCharacterDisplayName(record.character) or record.character),
+                record.location,tostring(record.quantity or 0)}
             if expandable then
                 values[1]=(expandedRows[key] and '[-] ' or '[+] ')..tostring(values[1] or '')
             end
@@ -8195,12 +9195,27 @@ function WGRCreateGearSearchView(
         end
     end
 
+    local function RefreshRows()
+        rowsDirty=true
+        Render()
+    end
+
     -- Event-driven live refresh bridge. Storage/mail code calls the global
     -- notifier; only an actually-visible Gear Search panel is rerendered.
-    frame.WGRGearSearchRender = Render
+    frame.WGRGearSearchRender = RefreshRows
+    frame.WGRGearSearchInvalidate=function()
+        rowsDirty=true
+        detailIndexCache=nil
+    end
+    frame.WGRGearSearchNeedsRefresh=function() return rowsDirty end
 
     WGRNotifyGearSearchChanged =
         function()
+            -- Always invalidate hidden locator caches. Rendering remains
+            -- visibility-scoped, so reopening unchanged data is free while
+            -- real inventory/routing changes are never missed.
+            if frame.WGRGatherGearInvalidate then frame.WGRGatherGearInvalidate() end
+            if frame.WGRGearSearchInvalidate then frame.WGRGearSearchInvalidate() end
             if not (frame and frame.IsShown and frame:IsShown()) then
                 return
             end
@@ -8385,7 +9400,10 @@ function WGRCreateGearSearchView(
         -- the user explicitly opens either locator, preserving Removed and
         -- Pause invariants.
         local paused = WGRRoutingIsPaused and WGRRoutingIsPaused()
-        local currentName = UnitName("player")
+        local currentName =
+            (WGRDataGetCurrentCharacterCanonicalIdentity
+                and WGRDataGetCurrentCharacterCanonicalIdentity())
+            or UnitName("player")
         local currentRemoved =
             currentName
             and WGRIsCharacterRemoved
@@ -8408,7 +9426,7 @@ function WGRCreateGearSearchView(
         if WGREndRoutingEvaluationCache then WGREndRoutingEvaluationCache() end
     end
 
-    local function SetView(viewKey, skipRemember)
+    local function SetView(viewKey, skipRemember, skipContentRefresh)
         if not skipRemember
             and WarboundGearRouterDB
             and WarboundGearRouterDB.interface
@@ -8416,6 +9434,8 @@ function WGRCreateGearSearchView(
             WarboundGearRouterDB.interface.lastGearFinderView =
                 viewKey
         end
+
+        frame.WGRGearFinderActiveView = viewKey
 
         local isRecommendations = viewKey == "RECOMMENDATIONS"
         local isGather = viewKey == "GATHER"
@@ -8439,16 +9459,27 @@ function WGRCreateGearSearchView(
         searchPanel:SetShown(isSearch)
         cleanupPanel:SetShown(isCleanup)
 
+        if skipContentRefresh then return end
+
         if isGather or isSearch then
-            ReconcilePhysicalSnapshots()
-            if isGather and GatherRender then
-                GatherRender()
-            elseif isSearch then
-                Render()
+            local dirty = isGather
+                and (not frame.WGRGatherGearNeedsRefresh or frame.WGRGatherGearNeedsRefresh())
+                or (not frame.WGRGearSearchNeedsRefresh or frame.WGRGearSearchNeedsRefresh())
+            if dirty then
+                ReconcilePhysicalSnapshots()
+                if isGather and GatherRender then
+                    GatherRender()
+                elseif isSearch then
+                    RefreshRows()
+                end
             end
         elseif isCleanup then
-            if CleanupRender then CleanupRender() end
-        elseif WGRRefreshGearFinder then
+            -- v0.73aq: switching views is not an explicit rescan. Once an
+            -- audit exists, redisplay its frozen rows instead of re-running
+            -- the full routing-aware Storage Cleanup planner.
+            if CleanupRender then CleanupRender(true) end
+        elseif WGRRefreshGearFinder and
+            (frame.WGRGearFinderNeedsRefresh ~= false or not frame.gearFinderLastResults) then
             WGRRefreshGearFinder(frame)
         end
     end
@@ -8502,7 +9533,7 @@ function WGRCreateGearSearchView(
     -- Recommendations remains the normal/default workflow. Gather Gear is an
     -- on-demand exception/check step for priority/spec changes, while Gear
     -- Search remains the general storage browser.
-    SetView("RECOMMENDATIONS", true)
+    SetView("RECOMMENDATIONS", true, true)
 
     frame.gearFinderRecommendationsTab = recTab
     frame.gearFinderGatherTab = gatherTab

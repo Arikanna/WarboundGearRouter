@@ -169,9 +169,10 @@ function WGRGetUniqueEquippedSameItemLevel(characterName, character, itemLink, s
         or tonumber(tostring(itemLink):match("item:(%d+)"))
     if not incomingID then return nil end
 
-    local currentName = UnitName("player")
-    local isCurrentCharacter = currentName and characterName
-        and string.lower(currentName) == string.lower(characterName)
+    local isCurrentCharacter =
+        WGRDataIsCurrentCharacter
+        and WGRDataIsCurrentCharacter(characterName)
+        or false
 
     local bestSameLevel = nil
     for _, slotID in ipairs(slotIDs) do
@@ -263,9 +264,14 @@ end
 local function FormatTooltipRecommendation(result, tooltip, displayContext, itemLink)
     if not result then return nil end
 
-    local currentCharacter = UnitName("player")
-    local isCurrentCharacter = result.name and currentCharacter
-        and string.lower(result.name) == string.lower(currentCharacter)
+    local isCurrentCharacter = result.name
+        and WGRDataIsCurrentCharacter
+        and WGRDataIsCurrentCharacter(result.name)
+        or false
+    local displayName = result.name
+        and WGRDataFormatCharacterDisplayName
+        and WGRDataFormatCharacterDisplayName(result.name)
+        or result.name
 
     -- A shared Warband Bank item is assigned to this character, but it is
     -- not physically "here" yet. Reserve HOLD HERE for Bags/PBK (or legacy
@@ -279,7 +285,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
             if isCurrentCharacter then
                 return "UPGRADE?  (paired setup incomplete)", 1.00, 0.35, 0.82
             end
-            return string.format("SEND TO: %s  (paired setup incomplete)", result.name), 1.00, 0.20, 0.20
+            return string.format("SEND TO: %s  (paired setup incomplete)", displayName), 1.00, 0.20, 0.20
         end
         local averageSuffix =
             result.weaponAverage
@@ -314,7 +320,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
         if trinketSummary and trinketSummary ~= "" then
             return string.format(
                 "SEND TO: %s  (%s)",
-                result.name,
+                displayName,
                 trinketSummary
             ),
                 1.00, 0.20, 0.20
@@ -322,7 +328,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
 
         return string.format(
             "SEND TO: %s  (+%d ilvl%s)",
-            result.name,
+            displayName,
             result.upgrade,
             averageSuffix
         ),
@@ -362,7 +368,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
         end
         return string.format(
             "HOLD ON: %s  (%sLEVEL %d, +%d ilvl%s)",
-            result.name,
+            displayName,
             specPrefix,
             result.requiredLevel,
             result.upgrade,
@@ -386,7 +392,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
         if isHeldHere then
             return "HOLD HERE" .. suffix, 0.20, 0.60, 1.00
         end
-        return string.format("HOLD ON: %s%s", result.name, suffix), 0.20, 0.60, 1.00
+        return string.format("HOLD ON: %s%s", displayName, suffix), 0.20, 0.60, 1.00
     end
 
     if result.kind == "unresolved" then
@@ -407,7 +413,7 @@ local function FormatTooltipRecommendation(result, tooltip, displayContext, item
 
         return string.format(
             "WBGR: CHECK %s%s",
-            tostring(result.name or "ROUTING"),
+            tostring(displayName or "ROUTING"),
             suffix
         ),
             1.00, 0.75, 0.20
@@ -435,10 +441,10 @@ local function WGRDetailedSelectedAction(
         or option.kind == "incomplete"
     then
         local isCurrent =
-            currentCharacter
-            and option.name
-            and string.lower(tostring(option.name))
-                == string.lower(tostring(currentCharacter))
+            option.name
+            and WGRDataIsCurrentCharacter
+            and WGRDataIsCurrentCharacter(option.name)
+            or false
 
         return isCurrent
             and "UPGRADE?"
@@ -449,10 +455,10 @@ local function WGRDetailedSelectedAction(
         local source = displayContext and displayContext.source
         local isSharedWarbandSource = source == "WARBAND_BANK"
         local isCurrent =
-            currentCharacter
-            and option.name
-            and string.lower(tostring(option.name))
-                == string.lower(tostring(currentCharacter))
+            option.name
+            and WGRDataIsCurrentCharacter
+            and WGRDataIsCurrentCharacter(option.name)
+            or false
 
         return isCurrent and not isSharedWarbandSource
             and "HOLD HERE"
@@ -498,6 +504,12 @@ local function WGRAddDetailedRoutingTrace(
         or nil
 
     for _, option in ipairs(trace) do
+        local optionDisplayName =
+            option.name
+            and WGRDataFormatCharacterDisplayName
+            and WGRDataFormatCharacterDisplayName(option.name)
+            or option.name
+
         local selectedAction =
             WGRDetailedSelectedAction(
                 option,
@@ -571,17 +583,17 @@ local function WGRAddDetailedRoutingTrace(
 
             local line = string.format(
                 "%s  (%s)%s",
-                tostring(option.name),
+                tostring(optionDisplayName),
                 detailText,
                 actionText
             )
 
             if option.selected == true then
                 local selectedIsCurrent =
-                    currentCharacter
-                    and option.name
-                    and string.lower(tostring(option.name))
-                        == string.lower(tostring(currentCharacter))
+                    option.name
+                    and WGRDataIsCurrentCharacter
+                    and WGRDataIsCurrentCharacter(option.name)
+                    or false
 
                 if selectedIsCurrent then
                     tooltip:AddLine(line, 1.00, 0.35, 0.82)
@@ -602,7 +614,7 @@ local function WGRAddDetailedRoutingTrace(
             tooltip:AddLine(
                 string.format(
                     "%s  (%sno upgrade)",
-                    tostring(option.name),
+                    tostring(optionDisplayName),
                     prefix
                 ),
                 0.72,
@@ -613,7 +625,7 @@ local function WGRAddDetailedRoutingTrace(
         elseif option.kind == "incomplete" then
             local line = string.format(
                 "%s  (paired setup incomplete)%s",
-                tostring(option.name),
+                tostring(optionDisplayName),
                 actionText
             )
 
@@ -644,7 +656,7 @@ local function WGRAddDetailedRoutingTrace(
             tooltip:AddLine(
                 string.format(
                     "%s  (%sHOLD: %s)%s",
-                    tostring(option.name),
+                    tostring(optionDisplayName),
                     prefix,
                     levelText,
                     actionText
@@ -664,7 +676,7 @@ local function WGRAddDetailedRoutingTrace(
             tooltip:AddLine(
                 string.format(
                     "%s  (%sCHECK: future eligibility unresolved)%s",
-                    tostring(option.name),
+                    tostring(optionDisplayName),
                     prefix,
                     actionText
                 ),
@@ -683,7 +695,7 @@ local function WGRAddDetailedRoutingTrace(
             tooltip:AddLine(
                 string.format(
                     "%s  (%sCHECK: unable to evaluate)%s",
-                    tostring(option.name),
+                    tostring(optionDisplayName),
                     prefix,
                     actionText
                 ),
@@ -768,14 +780,10 @@ local function AddWGRLineToTooltip(
         if result
             and result.name
         then
-            local currentCharacter =
-                UnitName
-                and UnitName("player")
-                or nil
             local isCurrentCharacter =
-                currentCharacter
-                and string.lower(tostring(result.name))
-                    == string.lower(tostring(currentCharacter))
+                WGRDataIsCurrentCharacter
+                and WGRDataIsCurrentCharacter(result.name)
+                or false
 
             if result.kind == "upgrade"
                 and isCurrentCharacter
@@ -812,10 +820,15 @@ local function AddWGRLineToTooltip(
                     verb = "SEND TO"
                 end
 
+                local displayName =
+                    WGRDataFormatCharacterDisplayName
+                    and WGRDataFormatCharacterDisplayName(result.name)
+                    or result.name
+
                 local targetSuffix =
                     verb == "HOLD HERE"
                     and ""
-                    or (" " .. tostring(result.name))
+                    or (" " .. tostring(displayName))
 
                 tooltip:AddLine(
                     "|cff00ff00WBGR:|r "
@@ -869,12 +882,18 @@ tooltip:AddLine(" ")
             )
 
             for _, option in ipairs(alternatives) do
+                local optionDisplayName =
+                    option.name
+                    and WGRDataFormatCharacterDisplayName
+                    and WGRDataFormatCharacterDisplayName(option.name)
+                    or option.name
+
                 if option.kind == "upgrade" then
                     if option.setupIncomplete == true then
                         tooltip:AddLine(
                             string.format(
                                 "%s  (Paired setup incomplete)",
-                                option.name
+                                optionDisplayName
                             ),
                             1.00,
                             0.35,
@@ -902,7 +921,7 @@ tooltip:AddLine(" ")
                                 belowThreshold
                                 and "%s  (%s, below threshold)"
                                 or "%s  (%s)",
-                                option.name,
+                                optionDisplayName,
                                 valueText
                             ),
                             1.00,
@@ -925,7 +944,7 @@ tooltip:AddLine(" ")
                     tooltip:AddLine(
                         string.format(
                             "%s  (%s)",
-                            option.name,
+                            optionDisplayName,
                             holdText
                         ),
                         0.20,
@@ -947,7 +966,7 @@ tooltip:AddLine(" ")
                     tooltip:AddLine(
                         string.format(
                             "%s  (%sHolder unresolved)",
-                            option.name,
+                            optionDisplayName,
                             prefix
                         ),
                         1.00,
@@ -969,7 +988,7 @@ tooltip:AddLine(" ")
                     tooltip:AddLine(
                         string.format(
                             "%s  (%sUnable to evaluate)",
-                            option.name,
+                            optionDisplayName,
                             prefix
                         ),
                         1.00,
@@ -3403,16 +3422,19 @@ local function IsCurrentCharacterBagnonButton(
 
     if owner.realm
         and currentRealm
-        and string.lower(owner.realm)
-            ~= string.lower(currentRealm)
     then
-        return false
+        local ownerRealmCompare = string.lower(owner.realm):gsub("[%s%-']", "")
+        local currentRealmCompare = string.lower(currentRealm):gsub("[%s%-']", "")
+
+        if ownerRealmCompare ~= currentRealmCompare then
+            return false
+        end
     end
 
     return true
 end
 
-function IsTransferableContainerItem(
+function WGRGetTransferableContainerItemBinding(
     bagID,
     slotID,
     itemLink
@@ -3421,19 +3443,19 @@ function IsTransferableContainerItem(
         or type(bagID) ~= "number"
         or type(slotID) ~= "number"
     then
-        return false
+        return nil
     end
 
     if not WGRQualityAllowed(
         itemLink
     ) then
-        return false
+        return nil
     end
 
     if not C_TooltipInfo
         or not C_TooltipInfo.GetBagItem
     then
-        return false
+        return nil
     end
 
     local data =
@@ -3445,7 +3467,7 @@ function IsTransferableContainerItem(
     if not data
         or not data.lines
     then
-        return false
+        return nil
     end
 
     if TooltipUtil
@@ -3480,7 +3502,7 @@ function IsTransferableContainerItem(
                     1,
                     true
                 ) then
-                    return false
+                    return nil
                 end
 
                 if clean:find(
@@ -3502,10 +3524,39 @@ function IsTransferableContainerItem(
         end
     end
 
-    return WGRBindingAllowed(
-        sawWarbound,
-        sawBoE
-    )
+    if sawWarbound
+        and WGRBindingAllowed(
+            true,
+            false
+        )
+    then
+        return "WARBAND"
+    end
+
+    if sawBoE
+        and WGRBindingAllowed(
+            false,
+            true
+        )
+    then
+        return "BOE"
+    end
+
+    return nil
+end
+
+function IsTransferableContainerItem(
+    bagID,
+    slotID,
+    itemLink
+)
+    return
+        WGRGetTransferableContainerItemBinding(
+            bagID,
+            slotID,
+            itemLink
+        )
+        ~= nil
 end
 
 
@@ -4313,8 +4364,13 @@ local function WGRRefreshOwnedWeaponComponentsForCurrentCharacter(
     InitializeDatabase()
     if not characterName then return end
 
-    local key = string.lower(characterName)
-    local owned = WarboundGearRouterDB.ownedWeaponComponents[key] or {
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
+    local owned = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.ownedWeaponComponents, characterName, true)
+        or WarboundGearRouterDB.ownedWeaponComponents[key]
+    owned = owned or {
         character = characterName,
         bags = {},
         bank = {},
@@ -4352,7 +4408,15 @@ local function WGRRefreshOwnedWeaponComponentsForCurrentCharacter(
     owned.equipped = equipped
     owned.equippedObserved = true
     owned.updated = time()
-    WarboundGearRouterDB.ownedWeaponComponents[key] = owned
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.ownedWeaponComponents,
+            characterName,
+            owned
+        )
+    else
+        WarboundGearRouterDB.ownedWeaponComponents[key] = owned
+    end
 end
 
 local function WGRCollectOwnedTrinketsFromHeldCache(cacheGroup)
@@ -4416,8 +4480,13 @@ local function WGRRefreshOwnedTrinketComponentsForCurrentCharacter(
     InitializeDatabase()
     if not characterName then return end
 
-    local key = string.lower(characterName)
-    local owned = WarboundGearRouterDB.ownedTrinketComponents[key] or {
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
+    local owned = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.ownedTrinketComponents, characterName, true)
+        or WarboundGearRouterDB.ownedTrinketComponents[key]
+    owned = owned or {
         character = characterName,
         bags = {},
         bank = {},
@@ -4465,7 +4534,15 @@ local function WGRRefreshOwnedTrinketComponentsForCurrentCharacter(
     owned.equipped = equipped
     owned.equippedObserved = true
     owned.updated = time()
-    WarboundGearRouterDB.ownedTrinketComponents[key] = owned
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.ownedTrinketComponents,
+            characterName,
+            owned
+        )
+    else
+        WarboundGearRouterDB.ownedTrinketComponents[key] = owned
+    end
 end
 
 local function WGRHeldGearScanBagIDs(
@@ -4642,36 +4719,48 @@ function WGRRefreshHeldGearSnapshot(
     InitializeDatabase()
 
     local characterName =
-        UnitName("player")
+        WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
 
     if not characterName then
         return nil
     end
 
     local key =
-        string.lower(
-            characterName
-        )
+        WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
     if WGRIsCharacterRemoved
         and WGRIsCharacterRemoved(
             characterName
         )
     then
-        WarboundGearRouterDB.heldGearSnapshots[
-            key
-        ] = nil
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(
+                WarboundGearRouterDB.heldGearSnapshots,
+                characterName
+            )
+        else
+            WarboundGearRouterDB.heldGearSnapshots[key] = nil
+        end
         return nil
     end
 
-    local snapshot =
-        WarboundGearRouterDB.heldGearSnapshots[
-            key
-        ]
-        or {
-            character =
-                characterName,
-        }
+    local snapshot = nil
+    if WGRDataGetCharacterMapValue then
+        snapshot = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.heldGearSnapshots,
+            characterName,
+            true
+        )
+    else
+        snapshot = WarboundGearRouterDB.heldGearSnapshots[key]
+    end
+    snapshot = snapshot or {
+        character = characterName,
+    }
 
     snapshot.character =
         characterName
@@ -4806,10 +4895,15 @@ function WGRRefreshHeldGearSnapshot(
     snapshot.updated =
         time()
 
-    WarboundGearRouterDB.heldGearSnapshots[
-        key
-    ] =
-        snapshot
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(
+            WarboundGearRouterDB.heldGearSnapshots,
+            characterName,
+            snapshot
+        )
+    else
+        WarboundGearRouterDB.heldGearSnapshots[key] = snapshot
+    end
 
     if WGRNotifyGearSearchChanged then
         WGRNotifyGearSearchChanged()
@@ -5122,11 +5216,16 @@ function WGRGetHeldGearSummary(
             characterName
         )
     then
-        WarboundGearRouterDB.heldGearSnapshots[
-            string.lower(
+        if WGRDataClearCharacterMapValue then
+            WGRDataClearCharacterMapValue(
+                WarboundGearRouterDB.heldGearSnapshots,
                 characterName
             )
-        ] = nil
+        else
+            WarboundGearRouterDB.heldGearSnapshots[
+                string.lower(characterName)
+            ] = nil
+        end
 
         return {
             character =
@@ -5139,12 +5238,18 @@ function WGRGetHeldGearSummary(
         }
     end
 
-    local snapshot =
-        WarboundGearRouterDB.heldGearSnapshots[
-            string.lower(
-                characterName
-            )
+    local snapshot = nil
+    if WGRDataGetCharacterMapValue then
+        snapshot = WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.heldGearSnapshots,
+            characterName,
+            true
+        )
+    else
+        snapshot = WarboundGearRouterDB.heldGearSnapshots[
+            string.lower(characterName)
         ]
+    end
 
     if not snapshot then
         return {
@@ -5292,15 +5397,18 @@ local function RecommendationBelongsToCurrentCharacter(
         return false
     end
 
-    local current =
-        UnitName("player")
+    local current = WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
 
     if not current then
         return false
     end
 
-    return string.lower(result.name)
-        == string.lower(current)
+    if WGRDataCharactersEqual then
+        return WGRDataCharactersEqual(result.name, current)
+    end
+    return string.lower(result.name) == string.lower(current)
 end
 
 local function RecommendationIsPotentialUpgradeForCurrentCharacter(result)
@@ -5310,9 +5418,14 @@ local function RecommendationIsPotentialUpgradeForCurrentCharacter(result)
     -- is actually met, so they must not receive the magenta overlay.
     if result.kind ~= "upgrade" then return false end
 
-    local current = UnitName("player")
+    local current = WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     if not current then return false end
 
+    if WGRDataCharactersEqual then
+        return WGRDataCharactersEqual(result.name, current)
+    end
     return string.lower(result.name) == string.lower(current)
 end
 
@@ -5333,15 +5446,18 @@ local function RecommendationNeedsMove(
         return false
     end
 
-    local current =
-        UnitName("player")
+    local current = WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
 
     if not current then
         return false
     end
 
-    return string.lower(result.name)
-        ~= string.lower(current)
+    if WGRDataCharactersEqual then
+        return not WGRDataCharactersEqual(result.name, current)
+    end
+    return string.lower(result.name) ~= string.lower(current)
 end
 
 local function WGRIsBagnonButtonActuallyVisible(button)
@@ -5469,7 +5585,9 @@ local function EvaluateBagnonButton(button, generation)
     -- A Removed character and that character's Bags/PBK are outside WBGR.
     -- Keep shared Warband Bank handling above available, but never classify
     -- or overlay character-local inventory while logged into a Removed alt.
-    local currentName = UnitName("player")
+    local currentName = WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     if currentName
         and WGRIsCharacterRemoved
         and WGRIsCharacterRemoved(currentName)
@@ -6210,7 +6328,9 @@ function ProcessTooltip(tooltip)
         return
     end
 
-    local currentName = UnitName("player")
+    local currentName = WGRDataGetCurrentCharacterCanonicalIdentity
+        and WGRDataGetCurrentCharacterCanonicalIdentity()
+        or UnitName("player")
     if currentName
         and WGRIsCharacterRemoved
         and WGRIsCharacterRemoved(currentName)

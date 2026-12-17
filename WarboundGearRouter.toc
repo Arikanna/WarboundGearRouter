@@ -2,16 +2,17 @@
 ## Title: Warbound Gear Router
 ## Notes: Routes Warbound gear through a prioritized alt roster.
 ## Author: Arikanna (Silvermoon)
-## Version: 0.73g
+## Version: 0.73dq
 ## IconTexture: Interface\AddOns\WarboundGearRouter\WBGRIcon
 ## AddonCompartmentFunc: WGRAddonCompartment_OnClick
-## Dependencies: DataStore, DataStore_Characters, DataStore_Inventory
-## OptionalDeps: DataStore_Containers, DataStore_Talents
+## OptionalDeps: DataStore, DataStore_Characters, DataStore_Inventory
 ## SavedVariables: WarboundGearRouterDB
 
 StaticData.lua
 CommandHelp.lua
 Database.lua
+CharacterDataProvider.lua
+NativeCharacterData.lua
 DataStoreHelpers.lua
 SpecRouting.lua
 RoutingPriority.lua

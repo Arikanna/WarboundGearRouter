@@ -113,14 +113,8 @@ local function WGRGetOwnedTrinketCachedSpecFit(
     -- the current live character. For an offline character, do not reconstruct
     -- spec eligibility from an item link; that was the source of the v0.65t
     -- Preservation->Devastation false-positive inheritance.
-    local currentName =
-        UnitName
-        and UnitName("player")
-        or nil
-
-    if currentName
-        and string.lower(tostring(currentName))
-            == string.lower(tostring(characterName or ""))
+    if WGRDataIsCurrentCharacter
+        and WGRDataIsCurrentCharacter(characterName)
     then
         return WGRTrinketFitsSpecificSpec(
             itemLink,
@@ -147,16 +141,19 @@ function WGRSaveLiveTrinketBaselineForSpec(
         return false
     end
 
-    local characterKey =
-        string.lower(characterName)
+    local characterKey = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(characterName)
 
-    WarboundGearRouterDB.specTrinketBaselines[
-        characterKey
-    ] =
-        WarboundGearRouterDB.specTrinketBaselines[
-            characterKey
-        ]
-        or {}
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(WarboundGearRouterDB.specTrinketBaselines, characterName, true)
+        or WarboundGearRouterDB.specTrinketBaselines[characterKey]
+    byCharacter = byCharacter or {}
+    if WGRDataSetCharacterMapValue then
+        WGRDataSetCharacterMapValue(WarboundGearRouterDB.specTrinketBaselines, characterName, byCharacter)
+    else
+        WarboundGearRouterDB.specTrinketBaselines[characterKey] = byCharacter
+    end
 
     local captured = {}
 
@@ -210,9 +207,7 @@ function WGRSaveLiveTrinketBaselineForSpec(
     local first = captured[1]
     local second = captured[2]
 
-    WarboundGearRouterDB.specTrinketBaselines[
-        characterKey
-    ][tostring(specID)] = {
+    byCharacter[tostring(specID)] = {
         specID = specID,
         specName = specName,
         trinket1 = first and first.item or nil,
@@ -239,10 +234,10 @@ function WGRGetSpecTrinketBaseline(
         return nil
     end
 
-    local byCharacter =
-        WarboundGearRouterDB.specTrinketBaselines[
-            string.lower(characterName)
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specTrinketBaselines, characterName, true)
+        or WarboundGearRouterDB.specTrinketBaselines[string.lower(characterName)]
 
     return byCharacter
         and byCharacter[tostring(specID)]
@@ -614,10 +609,10 @@ local function WGRGetHistoricalResolvedSpecTrinketLevels(
 
     InitializeDatabase()
 
-    local byCharacter =
-        WarboundGearRouterDB.specTrinketBaselines[
-            string.lower(characterName)
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specTrinketBaselines, characterName, true)
+        or WarboundGearRouterDB.specTrinketBaselines[string.lower(characterName)]
         or {}
 
     local own =
@@ -832,9 +827,15 @@ local function WGRBuildOwnedTrinketCandidatesForSpec(
 )
     InitializeDatabase()
 
-    local key = string.lower(tostring(characterName or ""))
+    local key = WGRDataGetCanonicalCharacterKey
+        and WGRDataGetCanonicalCharacterKey(characterName)
+        or string.lower(tostring(characterName or ""))
     local ownedTable = WarboundGearRouterDB.ownedTrinketComponents
-    local owned = ownedTable and ownedTable[key] or nil
+    local owned = ownedTable and (
+        WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(ownedTable, characterName, true)
+        or ownedTable[key]
+    ) or nil
     if type(owned) ~= "table" then
         return nil, false
     end
@@ -901,14 +902,8 @@ local function WGRBuildOwnedTrinketCandidatesForSpec(
     -- resolution rather than manufacturing an owned baseline from uncertain
     -- item-link data. A fresh live scan will replace this state.
     if unresolvedEligibility then
-        local currentName =
-            UnitName
-            and UnitName("player")
-            or nil
-
-        if not currentName
-            or string.lower(tostring(currentName))
-                ~= string.lower(tostring(characterName or ""))
+        if not (WGRDataIsCurrentCharacter
+            and WGRDataIsCurrentCharacter(characterName))
         then
             return nil, false
         end
@@ -1090,10 +1085,10 @@ function WGRGetResolvedSpecTrinketDiagnosticDetails(
         }
     end
 
-    local byCharacter =
-        WarboundGearRouterDB.specTrinketBaselines[
-            string.lower(characterName)
-        ]
+    local byCharacter = WGRDataGetCharacterMapValue
+        and WGRDataGetCharacterMapValue(
+            WarboundGearRouterDB.specTrinketBaselines, characterName, true)
+        or WarboundGearRouterDB.specTrinketBaselines[string.lower(characterName)]
         or {}
 
     local targetKey = tostring(specID)
@@ -1519,8 +1514,11 @@ function WGRGetTrinketTooltipUpgradeSummary(
     local parts = {}
     for _, group in ipairs(groups) do
         local delta = tonumber(group.upgrade) or 0
+        -- Upgrade deltas are signed values. Keep an explicit plus sign for
+        -- zero as well as positive values so compact multi-spec summaries
+        -- read consistently (for example: H/P +0, R +26 ilvl).
         local deltaText =
-            delta > 0
+            delta >= 0
             and ("+" .. tostring(delta))
             or tostring(delta)
 
@@ -1636,11 +1634,6 @@ function WGRGetSpecificSpecTrinketComparisonLevel(
     if (tonumber(first) or 0) == 0
         and (tonumber(second) or 0) == 0
     then
-        local currentName =
-            UnitName
-            and UnitName("player")
-            or nil
-
         local currentSpecInfo =
             GetCurrentSpecInfo
             and GetCurrentSpecInfo()
@@ -1651,9 +1644,8 @@ function WGRGetSpecificSpecTrinketComparisonLevel(
             and currentSpecInfo.id
             or nil
 
-        if currentName
-            and string.lower(tostring(currentName))
-                == string.lower(tostring(characterName))
+        if WGRDataIsCurrentCharacter
+            and WGRDataIsCurrentCharacter(characterName)
             and tonumber(currentSpecID) == tonumber(specID)
         then
             local live1 =
